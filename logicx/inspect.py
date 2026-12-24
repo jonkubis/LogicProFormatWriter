@@ -444,17 +444,18 @@ def environment_cables(pd) -> list:
 # --- §20 / §8.5 qSvE : MIDI note content -------------------------------------
 def midi_notes(pd) -> list:
     """MIDI note content of every note-bearing region (§8.5 / §42.9): each role-0x17 `qSvE`
-    (classId@0x06 = 0x17) holding at least one note. Returns [{idx, notes}], notes = [(tick, pitch,
-    velocity, length)], tick region-relative at 960 PPQ. ALL stored notes are returned, those cropped
-    away outside the region included; `session_model` drops them."""
+    (classId@0x06 = 0x17) holding at least one note. Returns [{idx, notes, muted}], notes = [(tick, pitch,
+    velocity, length)], tick region-relative at 960 PPQ, muted = the positions in `notes` of the muted ones.
+    ALL stored notes are returned, those cropped away outside the region included; `session_model` drops them."""
     from .projectdata import ProjectData
     out = []
     for r in pd.records:
         if r.tag != b"qSvE" or _u16(r.raw, 0x06) != 0x17:
             continue
-        notes = [(t, p, v, ln) for (t, p, v, ln, _flag, _fine) in ProjectData.decode_note_events(r.raw)]
+        notes = ProjectData.decode_note_events(r.raw)
         if notes:
-            out.append({"idx": _u32(r.raw, 0x08), "notes": notes})
+            out.append({"idx": _u32(r.raw, 0x08), "notes": [n[:4] for n in notes],
+                        "muted": {i for i, n in enumerate(notes) if n[4] & ProjectData.NOTE_MUTED}})
     return out
 
 

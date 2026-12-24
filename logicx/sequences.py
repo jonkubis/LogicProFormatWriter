@@ -166,6 +166,38 @@ def _parse_row(raw):
     return Row(n + 1, raw[0x24], _u32(raw, 0x2c), raw[0x3c:0x4c].hex(), _u16(raw, 0x30), link, bool(raw[0x27] & 0x08))
 
 
+def sequence_records(pd):
+    """(index, record) for every qeSM, karT and qSvE of the arrange-type sequences, in file order.
+
+    Sequences of other classes reuse the same indices, and a karT says class 0x17 whatever sequence
+    it is in, so a row belongs to the qeSM it follows, not to the first one with its number."""
+    ours = False
+    for r in pd.records:
+        if r.tag not in (b"qSvE", b"qeSM", b"karT") or len(r.raw) < 0x24:
+            continue
+        if r.tag == b"qeSM":
+            ours = _u16(r.raw, 0x06) == SEQUENCE_CLASS
+        if ours if r.tag == b"karT" else _u16(r.raw, 0x06) == SEQUENCE_CLASS:
+            yield _u32(r.raw, 0x08) >> 18, r
+
+
+def structure_errors(pd) -> list:
+    """What breaks the rules every real project keeps (581 checked): a sequence's rows are numbered
+    0, 1, 2..., each placement is on a row its own sequence has, and the sequence it plays exists.
+    A list of messages, empty if all is well. Logic may refuse a file that breaks them."""
+    graph, out = SequenceGraph(pd), []
+    for i, s in sorted(graph.seqs.items()):
+        if [r.number for r in s.rows] != list(range(1, len(s.rows) + 1)):
+            out.append(f"sequence {i} ({s.name}): rows are not numbered in order")
+        lost = sum(not 1 <= p.track <= len(s.rows) for p in s.placements)
+        if lost:
+            out.append(f"sequence {i} ({s.name}): {lost} placements on rows it does not have")
+        gone = sum(p.status == SEQ_PLACE and p.child is not None and p.child not in graph.seqs for p in s.placements)
+        if gone:
+            out.append(f"sequence {i} ({s.name}): {gone} placements of sequences that do not exist")
+    return out
+
+
 class Sequence:
     """One sequence: `name`, `length_ticks`, `rows` [Row], `placements` [Placement]."""
 
@@ -181,10 +213,7 @@ class SequenceGraph:
 
     def __init__(self, pd):
         self.seqs = {}
-        for r in pd.records:
-            if r.tag not in (b"qSvE", b"qeSM", b"karT") or len(r.raw) < 0x24 or _u16(r.raw, 0x06) != SEQUENCE_CLASS:
-                continue
-            i = (_u32(r.raw, 0x08) or 0) >> 18
+        for i, r in sequence_records(pd):
             s = self.seqs.get(i) or self.seqs.setdefault(i, Sequence(i))
             if r.tag == b"qSvE":
                 s.placements += [parse_placement(ev, i, o) for o, ev in iter_placements(r.raw)]

@@ -1113,10 +1113,11 @@ class ProjectData:
     # (proven F4b@bar1 vs F4c@bar2: identical note bytes). See spec §8.5.
     MIDI_NOTE_ORIGIN = 38400          # note pos field = 38400 + region-relative tick@960
     NOTE_EVENT_SIZE = 0x20            # 32-byte note event
+    NOTE_MUTED = 0x10                 # in the flag byte +0x0f (confirmed in Logic, §42.9)
     NOTE_QSVE_TAIL = bytes.fromhex("f1000000ffffff3f0000000000000000")
 
     @classmethod
-    def _enc_note_event(cls, tick, pitch, velocity, length, last, fine=0):
+    def _enc_note_event(cls, tick, pitch, velocity, length, last, fine=0, muted=False):
         """One 32-byte MIDI note event. `tick` = region-relative 960-PPQ start
         (stored as MIDI_NOTE_ORIGIN+tick); `length` = duration in ticks; `last`
         sets the 0x80 terminal flag bit; `fine` = the +0x0a fine-velocity low
@@ -1128,7 +1129,7 @@ class ProjectData:
         e[0x0a] = fine & 0xff
         e[0x0b] = velocity & 0xff
         e[0x0c] = pitch & 0xff
-        e[0x0f] = 0x01 | (0x80 if last else 0x00)
+        e[0x0f] = 0x01 | (0x80 if last else 0x00) | (cls.NOTE_MUTED if muted else 0x00)
         e[0x10] = 0x40
         e[0x17] = 0x89
         struct.pack_into("<HI", e, 0x1a, dur & 0xFFFF, dur >> 16)
@@ -1137,12 +1138,13 @@ class ProjectData:
     @classmethod
     def build_note_qsve_payload(cls, notes):
         """Region qSvE payload for notes=[(tick, pitch, velocity, length)] (tick
-        region-relative @960 PPQ). Sorted by start; the last note gets the
-        terminal flag. Empty ⇒ just the 16-byte tail."""
+        region-relative @960 PPQ), each with an optional fifth element: True =
+        muted. Sorted by start; the last note gets the terminal flag. Empty ⇒
+        just the 16-byte tail."""
         ns = sorted(notes)
         body = bytearray()
-        for i, (tick, pitch, vel, length) in enumerate(ns):
-            body += cls._enc_note_event(tick, pitch, vel, length, last=(i == len(ns) - 1))
+        for i, (tick, pitch, vel, length, *muted) in enumerate(ns):
+            body += cls._enc_note_event(tick, pitch, vel, length, last=(i == len(ns) - 1), muted=any(muted))
         return bytes(body) + cls.NOTE_QSVE_TAIL
 
     @staticmethod
@@ -4080,7 +4082,7 @@ def synthesize_midi_regions(pd, specs, *, prototype, region_index_base=MIDI_REGI
                 struct.pack_into("<I", nb, 0x08, ridx)
                 b = bytearray(bytes(nb) + payload)
             elif tag == b"qeSM":                               # region container
-                maxend = max((t + ln for (t, _p, _v, ln) in notes), default=0)
+                maxend = max((n[0] + n[3] for n in notes), default=0)
                 struct.pack_into("<I", b, 0x78, max(3840, -(-maxend // 3840) * 3840))   # length
                 struct.pack_into("<I", b, 0x11c, tick)                                   # start
                 rb = _set_region_name(bytes(b), name) if name else bytes(b)

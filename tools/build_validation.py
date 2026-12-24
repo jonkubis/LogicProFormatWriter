@@ -8,7 +8,7 @@
 value in a field whose meaning was uncertain, so Logic's inspector tells what the field is; 9 is the
 same for MIDI regions. 6-8 are for one command and a save IN Logic; the ProjectData from before that is
 kept in `validate_in_logic/before/` for diffing (PROJECTDATA_FORMAT.md §42.5, §42.7, §42.8). 10-12 check
-what we write and assume about MIDI playlists, plain folders and folder lengths.
+what we write and assume about MIDI playlists, plain folders and folder lengths (all confirmed 2026-12-23).
 An existing bundle is only replaced with --force.
 """
 import plistlib
@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from logicx.playlist_writer import PlaylistWriter, clear_track, write_take_folder, write_track_alternatives  # noqa: E402
 from logicx.projectdata import ProjectData, synthesize_av_region_bundle  # noqa: E402
-from logicx.sequences import ARRANGE, Fades, SequenceGraph  # noqa: E402
+from logicx.sequences import ARRANGE, Fades, SequenceGraph, structure_errors  # noqa: E402
 
 SRC, OUT = ROOT / "fixtures/TAKES3.logicx", ROOT / "validate_in_logic"
 BAR, SPB = 3840, 88200                       # ticks and samples per bar: 4/4, 120 BPM, 44.1 kHz
@@ -214,6 +214,7 @@ def build(name, fill, force=False):
     out = fill(pd)
     data = (out if isinstance(out, ProjectData) else pd).serialize()
     assert ProjectData.parse(data).serialize() == data
+    assert not structure_errors(ProjectData.parse(data)), structure_errors(ProjectData.parse(data))
     if d.exists():
         shutil.rmtree(d)
     (d / "Alternatives").mkdir(parents=True)

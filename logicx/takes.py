@@ -3,7 +3,9 @@
 
 TAKE FOLDER. A `0x20` placement whose child sequence is a mini-arrangement of LANES (karT
 rows): rowType 1 = take lane, 6 = comp lane. Lane placements are FOLDER-RELATIVE; placement
-flag 0x10 = not audible. A comp SECTION is its own gRuA cut from the source take (trim/length
+flag 0x10 = not audible. The folder's own length cuts off what its lanes hold (cropping a folder in Logic
+leaves the takes alone): `playing_regions` and `playlists` give what is left, `take_folders` the whole
+regions. A comp SECTION is its own gRuA cut from the source take (trim/length
 are the section), named after the comp; tail+0x6a = the source take's id, which the take
 itself carries at tail+0x6e. So a comp is a list of clips — a Pro Tools comp playlist — and
 each take lane is an alternate playlist.
@@ -17,11 +19,12 @@ record. One alternative = one Pro Tools playlist.
 """
 from __future__ import annotations
 
+import math
 import struct
 
 from .projectdata import _u32
 from .sequences import AUDIO_PLACE, INACTIVE, NONE, ROW_COMP, ROW_TRACK, SEQ_PLACE, SequenceGraph
-from .session import _placed_region, _region_records, _settings
+from .session import _lfua_sample_rate, _placed_region, _region_records, _settings
 
 
 def _u16(b, o): return struct.unpack_from("<H", b, o)[0] if o + 2 <= len(b) else 0
@@ -33,6 +36,28 @@ class _Context:
     def __init__(self, pd, graph=None):
         self.pd, self.graph = pd, graph or SequenceGraph(pd)
         self.grua, self.lfua = _region_records(pd)
+        self.tempo = pd.get_tempo_map() or [(0, 120.0)]
+
+    def seconds(self, a, b):
+        """Time from song tick `a` to song tick `b`."""
+        starts = [-math.inf] + [t for t, _bpm in self.tempo[1:]] + [math.inf]
+        return sum(max(0, min(b, t1) - max(a, t0)) * 60 / (bpm * 960)
+                   for (_t, bpm), t0, t1 in zip(self.tempo, starts, starts[1:]))
+
+    def cut(self, r, p, length):
+        """The fields of lane region `r` that change because its folder `p` is only `length` ticks long
+        ({} if it fits; region ends fall between ticks, so 2 ticks over is a fit)."""
+        left = max(length - r["position_tick"], 0)
+        if r["kind"] == "midi":
+            return {"length_ticks": left} if (r["length_ticks"] or 0) > left + 2 else {}
+        at, rate = p.tick + r["position_tick"], _lfua_sample_rate(self.lfua_raw(r["file_index"]))
+        if r.get("length_samples", 0) <= self.seconds(at, at + left + 2) * rate:
+            return {}
+        return {"length_samples": round(self.seconds(at, at + left) * rate), "fade_out": 0, "out_curve": 0,
+                "fade_out_type": "out"}
+
+    def lfua_raw(self, f):
+        return self.pd.records[self.lfua[f]].raw if f in self.lfua else None
 
     def region(self, p):
         s = self.graph.seqs.get(p.child)
@@ -73,6 +98,8 @@ def _decode_folder(ctx, p):
     for row in seq.rows:
         ps = sorted(seq.on_row(row.number), key=lambda q: q.tick)
         regs, tails = [ctx.region(q) for q in ps], [ctx.tail(q) for q in ps]
+        for r in regs if seq.length_ticks else ():
+            r["folder_cut"] = ctx.cut(r, p, seq.length_ticks)
         is_active = any(r["active"] for r in regs)
         if row.kind == ROW_COMP:
             sections = []
@@ -113,7 +140,8 @@ def _folders_in(ctx, seq, row=None):
 
 def take_folders(pd, graph=None) -> list:
     """Every take folder in the ARRANGEMENT (folders inside inactive track alternatives are in
-    `track_alternatives`). Section and region ticks are folder-relative:
+    `track_alternatives`). Section and region ticks are folder-relative; a region's `folder_cut` holds the
+    fields that differ in what the folder lets through:
 
       [{track, position_tick, length_ticks, child_seq, name, muted, expanded, has_comp,
         lanes:  [{lane, kind: 'take'|'comp', active}],
@@ -138,7 +166,15 @@ def playing_regions(folder) -> list:
     return [{**{k: v for k, v in r.items() if k != "active"}, "track": folder["track"],
              "position_tick": folder["position_tick"] + r["position_tick"],
              "muted": folder["muted"] or r["muted"], "take_folder": folder["child_seq"], "comp": a["letter"], "lane": a["lane"]}
-            for r in regs]
+            for r in _heard(regs)]
+
+
+def _heard(regions):
+    """Lane regions as their folder lets them through; those past its end are dropped."""
+    for r in regions:
+        cut = r.get("folder_cut") or {}
+        if cut.get("length_samples", 1) and cut.get("length_ticks", 1):
+            yield {k: v for k, v in {**r, **cut}.items() if k != "folder_cut"}
 
 
 def _clip(r, base=0):
@@ -154,16 +190,16 @@ def _clip(r, base=0):
 
 def playlists(folder) -> list:
     """One take folder as DAW-neutral playlists (the Pro Tools view): one per comp and one per
-    non-empty take, clips at song ticks. `main` marks the one Logic plays."""
+    non-empty take, clips at song ticks, cut where the folder ends. `main` marks the one Logic plays."""
     a, base, out = folder.get("active") or {}, folder["position_tick"], []
     for c in folder["comps"]:
         out.append({"name": c["name"] if isinstance(c["name"], str) else f"Comp {c['letter']}",
                     "kind": "comp", "letter": c["letter"], "main": a.get("lane") == c["lane"],
-                    "clips": [_clip(s["region"], base) for s in c["sections"]]})
+                    "clips": [_clip(r, base) for r in _heard(s["region"] for s in c["sections"])]})
     for t in folder["takes"]:
         if not t["empty"]:
             out.append({"name": t["name"], "kind": "take", "take_number": t["take_number"],
-                        "main": a.get("lane") == t["lane"], "clips": [_clip(r, base) for r in t["regions"]]})
+                        "main": a.get("lane") == t["lane"], "clips": [_clip(r, base) for r in _heard(t["regions"])]})
     return out
 
 

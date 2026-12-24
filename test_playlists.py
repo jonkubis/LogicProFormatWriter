@@ -14,7 +14,7 @@ from pathlib import Path
 from logicx.playlist_writer import PlaylistWriter, clear_track, write_take_folder, write_track_alternatives
 from logicx.inspect import midi_notes
 from logicx.projectdata import ProjectData, _baked_infra, iter_events, synthesize_midi_regions
-from logicx.sequences import ARRANGE, Fades, SequenceGraph, Settings, fade_type_name, is_placement, pack_fades, pack_settings, parse_placement
+from logicx.sequences import ARRANGE, fade_type_name, Fades, is_placement, pack_fades, pack_settings, parse_placement, sequence_records, SequenceGraph, Settings, structure_errors
 from logicx.session import audio_regions, session_model
 from logicx.takes import alternative_playlists, playlists, take_folders, track_alternatives
 
@@ -371,6 +371,21 @@ f = take_folders(reparse(pd))[0]
 ok((f["position_tick"], f["length_ticks"]) == (2 * BAR, 12 * BAR), "a 12-bar folder at bar 3 is stored as 12 bars")
 ok(take_folders(alt(7))[0]["length_ticks"] == 4 * BAR, "Logic's own 4-bar folder")
 
+# --- cropping a folder cuts what it plays, not its takes (seen in Logic: 12 FOLDER LENGTHS) ------------------------
+pd = emptied()
+pd.set_tempo_map([(0, 120.0), (3 * BAR, 60.0)])
+child = write_take_folder(pd, 1, [{"name": n, "main": n == "b", "clips": [
+    {"file": f, "position_tick": BAR, "trim_in_samples": 0, "length_samples": 4 * SPB, "fade_out": 441},
+    {"file": f, "position_tick": 20 * BAR, "trim_in_samples": 0, "length_samples": SPB}]} for n, f in (("a", "take1.wav"), ("b", "take2.wav"))])
+PlaylistWriter(pd)._meta(child, 0x3C, struct.pack("<I", 2 * BAR + BAR // 2))          # 2.5 bars: half a bar at 60 bpm
+pd = reparse(pd)
+f = take_folders(pd)[0]
+ok([[r["length_samples"] for r in t["regions"]] for t in f["takes"]] == [[4 * SPB, SPB]] * 2, "the takes keep their full length")
+heard = [r for r in session_model(pd)["audio_regions"] if r["track"] == 1]
+ok([(r["position_tick"], r["length_samples"], r["fade_out"]) for r in heard] == [(BAR, 3 * SPB, 0)],
+   "the playing take stops where the folder does, through a tempo change")
+ok([[c["length_samples"] for c in p["clips"]] for p in playlists(f)] == [[3 * SPB]] * 2, "so do its playlists")
+
 # --- MIDI event lists: notes among controllers, extended and off-grid notes --------------------------------------
 note = lambda tick, pitch, n=0: ProjectData._enc_note_event(tick, pitch, 100, 480.5, last=False) + (bytes(7) + b"\xa3" + bytes(8)) * n
 cc = lambda tick, n=0: struct.pack("<BBHI", 0xB0, 0x40, 0, 38400 + tick) + bytes([0, 0, 0, 64, 1, 0, 0, 1]) + (bytes(7) + b"\xa7" + bytes(8)) * n
@@ -381,6 +396,40 @@ raw = bytes(raw) + body
 ok([len(e) for e in iter_events(raw)] == [16, 80, 48, 32, 32], "events are split by their continuation words")
 ok([n[:4] for n in ProjectData.decode_note_events(raw)] == [(0, 60, 100, 480.5), (960.5, 62, 100, 480.5), (1000, 63, 100, 480.5)],
    "every note is read: after a controller, extended, off the grid, on another channel")
+
+# --- muted notes (seen in Logic: 10 MIDI CHECK, the note at beat 4) ------------------------------------------------
+pd = saved("MIDITAKES_before")
+clear_track(pd, 1)
+MN = {"name": "m", "position_tick": 0, "length_ticks": BAR, "notes": [(0, 60, 90, 480), (960, 60, 90, 480)], "muted_notes": [(960, 60, 90, 480)]}
+write_track_alternatives(pd, 1, [{"name": "A", "main": True, "clips": [MN]}, {"name": "B", "main": False, "clips": [MN]}])
+m = session_model(reparse(pd))
+ok([{k: p["clips"][0][k] for k in MN} for p in m["track_alternatives"][0]["playlists"]] == [MN, MN], "muted notes round-trip")
+got = next(r for r in m["midi_regions"] if r["track"] == 1)
+ok((got["notes"], got["muted_notes"]) == (MN["notes"], MN["muted_notes"]), "and are kept apart from what plays, even beside an equal note")
+pd = saved("MIDITAKES")
+child = take_folders(pd)[0]["child_seq"]
+PlaylistWriter(pd)._meta(child, 0x3C, struct.pack("<I", BAR))
+r = session_model(pd)["midi_regions"][0]
+ok((r["length_ticks"], len(r["notes"])) == (BAR, 4), "a cropped folder cuts MIDI takes too")
+
+# --- rows belong to the sequence they follow (a bundle that broke this did not open in Logic) ----------------------
+pd = saved("MIDITAKES_before")                                       # has a class-5 sequence numbered like the container
+clear_track(pd, 1)
+write_track_alternatives(pd, 1, [{"name": n, "main": n == "A", "clips": [MN]} for n in "ABC"])
+pd, owner, under = reparse(pd), None, {}
+for r in pd.records:
+    if r.tag == b"qeSM":
+        owner = struct.unpack_from("<H", r.raw, 6)[0], struct.unpack_from("<I", r.raw, 8)[0] >> 18
+    elif r.tag == b"karT" and struct.unpack_from("<I", r.raw, 0x12)[0] != 0x7FFFFFFF:
+        under[owner] = under.get(owner, 0) + 1
+box = next(i for i, s in SequenceGraph(pd).seqs.items() if s.name == "Track Alternatives")
+ok((under.get((0x17, box)), under.get((5, box))) == (2, None), "an alternative's row goes into the container, not its namesake")
+ok(structure_errors(pd) == [], "and every region is on a row that exists")
+rows = [r for i, r in sequence_records(pd) if i == box and r.tag == b"karT"][:2]
+at = 1 + next(i for i, r in enumerate(pd.records) if r.tag == b"qeSM" and r.raw[6:12] == b"\5\0" + struct.pack("<I", box << 18))
+pd.records = [r for r in pd.records if not any(r is x for x in rows)]
+pd.records[at:at] = rows
+ok(structure_errors(pd) == [f"sequence {box} (Track Alternatives): 2 placements on rows it does not have"], "misplaced rows are caught")
 
 # --- a MIDI region's bar number must not leak into its settings (it used to land in Dynamics) -----------------------
 pd = saved("MIDITAKES_before")

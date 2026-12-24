@@ -20,7 +20,7 @@ clip). Comp clips without any of these get Logic's own Quick Swipe crossfades. I
 refused in a take folder: Logic never has them on a lane.
 
 A MIDI clip has `notes` [(tick, pitch, velocity, length)] and `length_ticks` instead of a file and a cut,
-plus `name` and optionally `transpose`, `velocity_offset`, `dynamics_percent`. The track must be an
+plus `name` and optionally `muted_notes`, `transpose`, `velocity_offset`, `dynamics_percent`. The track must be an
 instrument track, and a MIDI playlist cannot be a comp (Logic has no MIDI comping).
 
 Records are cloned from the project itself and only decoded fields are changed. The gnoS object
@@ -38,7 +38,7 @@ from types import SimpleNamespace
 from .inspect import audio_files
 from .projectdata import Record, _baked_infra, _instrument_arrange_positions, _u32, synthesize_midi_regions
 from .sequences import ARRANGE, INACTIVE, META_LENGTH, META_START, NONE, REGION_ORIGIN, ROW_COMP, ROW_STUB, ROW_TRACK, SEQUENCE_CLASS
-from .sequences import CROSSFADES, Fades, SequenceGraph, Settings, fade_type_number, iter_placements, pack_fades, pack_settings
+from .sequences import CROSSFADES, Fades, SequenceGraph, Settings, fade_type_number, iter_placements, pack_fades, pack_settings, sequence_records
 from .session import MARKER_ORIGIN, _lfua_filename, _lfua_sample_rate, _region_records
 
 _TAIL = bytes.fromhex("f1000000ffffff3f0000000000000000")       # end-of-events marker
@@ -175,7 +175,7 @@ class PlaylistWriter:
             raise ValueError(f"track {track} is not an instrument track; it cannot hold MIDI clips")
         base = 1 + max(_seq(r) for r in self.pd.records if len(r.raw) >= 0x24 and _cls(r) == SEQUENCE_CLASS
                        and r.tag in (b"qSvE", b"qeSM", b"karT"))
-        specs = [(ordinal, [tuple(n[:4]) for n in c["notes"]], math.floor(c["position_tick"]), c.get("name") or "MIDI")
+        specs = [(ordinal, [tuple(n[:4]) for n in c["notes"]] + [(*n[:4], True) for n in c.get("muted_notes", ())], math.floor(c["position_tick"]), c.get("name") or "MIDI")
                  for c in clips]
         out = [i >> 18 for i in synthesize_midi_regions(self.pd, specs, prototype=_baked_infra()["midi_region_proto"],
                                                         region_index_base=base << 18)]
@@ -279,7 +279,7 @@ class PlaylistWriter:
         return [fd for fd, _end in out]
 
     def _records(self, index, tag):
-        return [r for r in self.pd.records if r.tag == tag and _seq(r) == index and _cls(r) == SEQUENCE_CLASS]
+        return [r for i, r in sequence_records(self.pd) if i == index and r.tag == tag]
 
     def _event_record(self, index):
         """The qSvE holding sequence `index`'s placements."""

@@ -11,7 +11,7 @@ and every AUDIO and MIDI region with its **absolute position, content, and edits
     #                          fade_in, fade_out, in_curve, out_curve, fade_out_type, muted,
     #                          gain_db, transpose, fine_tune, looped, loop_ticks}]
     # m["midi_regions"]   -> [{track, position_tick, length_ticks, name, notes:[(tick,pitch,vel,len)],
-    #                          muted, transpose, velocity_offset, dynamics_percent, looped, loop_ticks}]
+    #                          muted_notes:[same], muted, transpose, velocity_offset, dynamics_percent, looped, loop_ticks}]
     # m["take_folders"] / m["track_alternatives"] -> playlists (see logicx.takes)
     # m["tempo_map"] / ["meter_map"] / ["markers"] / ["initial_bpm"]
 
@@ -23,7 +23,7 @@ crossfade into the next region ('x', 'eqp', 'xs').
 Region settings are reported, not applied: MUTED REGIONS ARE INCLUDED (check `muted`), a looped
 region appears once (`loop_ticks` = total length with its repeats; None = until the next region),
 and MIDI notes are as stored, before transpose, velocity and dynamics. Notes that start outside their
-region (cropped away) are left out. Plain folders are opened: their regions appear on the arrange
+region (cropped away) are left out, and muted ones are listed apart. Plain folders are opened: their regions appear on the arrange
 track with the same channel. Logic ignores `transpose` / `fine_tune` on audio without a flex mode.
 Everything here is verified against real sessions (see PROJECTDATA_FORMAT.md §3–§8, §17/§35.1,
 §36); the audio-region trim-in (`gRuA pay+0x06`) is §17.
@@ -161,18 +161,21 @@ def session_model(pd) -> dict:
     graph = SequenceGraph(pd)
     folders = _tk.take_folders(pd, graph)
     alts = _tk.track_alternatives(pd, graph)
-    stored = {r["idx"] >> 18: r["notes"] for r in _lx.midi_notes(pd)}
+    stored = {r["idx"] >> 18: r for r in _lx.midi_notes(pd)}
 
-    def midi_content(child):
+    def midi_content(child, length=None):
+        """Name, length and notes of a MIDI region; `length` if its take folder cuts it shorter."""
         s = graph.seqs[child]
-        return {"name": s.name, "length_ticks": s.length_ticks,
-                "notes": [n for n in stored.get(child, []) if 0 <= n[0] < s.length_ticks]}
+        r, length = stored.get(child, {"notes": [], "muted": ()}), length or s.length_ticks
+        inside = [(i in r["muted"], n) for i, n in enumerate(r["notes"]) if 0 <= n[0] < length]
+        return {"name": s.name, "length_ticks": length, "notes": [n for m, n in inside if not m],
+                "muted_notes": [n for m, n in inside if m]}
 
     def with_notes(playlists):
         for p in playlists:
             for c in p["clips"]:
                 if c.get("kind") == "midi":
-                    c.update(midi_content(c["child_seq"]))
+                    c.update(midi_content(c["child_seq"], c["length_ticks"]))
         return playlists
 
     # what PLAYS: plain regions on arrange tracks, plus each take folder's active comp/take.
@@ -187,7 +190,8 @@ def session_model(pd) -> dict:
             if r["kind"] == "audio":
                 audio.append(r)
             else:
-                midi.append({**{k: v for k, v in r.items() if k not in ("kind", "child_seq")}, **midi_content(r["child_seq"])})
+                midi.append({**{k: v for k, v in r.items() if k not in ("kind", "child_seq")},
+                             **midi_content(r["child_seq"], r["length_ticks"])})
 
     si = _lx.song_info(pd)
     return {

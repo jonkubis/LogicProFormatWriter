@@ -2167,6 +2167,20 @@ Arrange/track rows; verified on **142 sessions** (6963 populated arrange rows wi
 
 ---
 
+### §18.3 Which sequence a `karT` belongs to
+
+**The `qeSM` it follows, nothing else.** A `karT` has `classId` 0x17 whatever sequence it sits in, and its `idx` is only
+unique within the sequence's own class: sequences of classes 5, 8, 22 and others reuse the same indices. In all 581
+real projects (134,427 `karT`) every row comes after its `qeSM`, before that sequence's `qSvE`, and carries the same `idx`.
+Looking a row up by `idx` alone can find another sequence's: 700 rows of class-8 sequences share an index with a class-0x17
+one. `sequences.sequence_records` assigns them by position.
+
+Three more rules hold in all 581, and `sequences.structure_errors` checks them: rows are numbered 0, 1, 2... in order; every
+placement is on a row its own sequence has (165,803 placements); a `0x20` placement's child sequence exists. A project whose
+63 inactive-alternative regions were on missing rows, because their 9 rows had gone to a class-5 sequence with the same
+index, was refused by Logic as corrupted; with the rows in place, and nothing else changed but IDs and timestamps, it
+opens (2026-12-23). One with a single such region had opened anyway, so Logic does not always object.
+
 ### §8.7 lFuA extended fields (byte-coverage push)
 `AudioFileRef` record; verified on **142 sessions, 17,791 records**. The record carries a plain UTF-8 descriptor and **no macOS bookmark/alias blob anywhere** (0/17738 records contain `book`/`alis`/`bplist`). Reference points: `payload+0x00` (raw+0x24); the `LFUA` sub-header; the `EVAW` container descriptor 4CC (with several fields at negative offsets from it).
 
@@ -2597,11 +2611,13 @@ with three takes and two comps, a track with three alternatives, and both in one
   minus the row number (s16), `0xd8` = 4 × the parent sequence (38,148 of 38,148 real regions). Written lanes match.
 
 A folder's own `qeSM` holds its length at name end `+0x3c` and its position at `+0xe0`, like a MIDI region's.
+**The length crops what the folder plays** (confirmed in Logic 2026-12-23: 4-bar takes in a folder set to 2 bars show and
+play 2 bars). The takes keep their full length. In 36 of 187 real folders the playing lane runs past the end, by up to
+2,477 ticks, and in 14 of those the next region starts exactly at the cut. No lane region starts before its folder.
+`playing_regions`, `playlists` and `session_model` return the cropped regions, `take_folders` the whole ones.
 
 ### 42.5 Open
-- Whether Logic crops what a take folder plays to the folder's own length (42 of 187 real folders are shorter than
-  their takes), whether regions in a plain folder count from the folder's start as in a take folder, and which
-  note byte is the note's mute: `validate_in_logic/` 10-12 are built to answer these.
+- Whether a plain folder's length crops its contents, as a take folder's does. No real project has one.
 - MIDI placement byte `0x33` (5, 6, 7, 11, 15 occur): 6 and 11 change nothing visible in Logic.
 - Placement `0x0c` bits `0x10` (outside take folders), `0x2000`, `0x80000`, `0x200000`, `0x10000000`,
   `0x20000000`, `0x38` bit `0x10` and `gRuA` payload `0x26` = 1: occur in real files, change nothing visible in Logic.
@@ -2670,10 +2686,11 @@ Checked on all 79,170 lists of 581 projects: every one ends at its end marker, a
 | off | sz | field |
 |---|---|---|
 | 0x00 | 1 | status; for `0x80` and up the low 4 bits are the channel |
-| 0x01 | 1 | flags; `0x40` on 78% of notes, unknown |
+| 0x01 | 1 | flags; `0x40` on 78% of notes, `0x20` on 348: neither shows in Logic |
 | 0x02 | 2 | sub-tick fraction of the position, /65536 |
 | 0x04 | 4 | position = 38400 + tick from the region start; negative ticks occur |
 | 0x0b / 0x0c | 1 | velocity / pitch, or the controller's data 2 / data 1 |
+| 0x0f | 1 | notes: flags. `0x10` = **muted** (confirmed in Logic 2026-12-23; 1,001 of 730,101 notes), `0x80` = last or selected; `0x04` shows no effect |
 | 0x1a | 2 | notes: sub-tick fraction of the length. With it 2,950 notes end exactly on another note's start, without it 38 |
 | 0x1c | 4 | notes: length in ticks |
 
@@ -2689,6 +2706,7 @@ index of a `qeSM`, `qSvE`, `tSxT` or `lytS`.
 ### 42.10 Plain folders
 *Pack Folder* (`fixtures/logic_saves/FOLDER`) adds a track with a channel of its own and puts one `0x20` placement on
 it. The child sequence is a complete track list: its rows keep the channels of the tracks the regions came
-from, and end with the same master row (rowType 3) as the arrange list. The regions' positions are taken as
-folder-relative, as in a take folder; the one control starts at bar 1, so that is not proven. `session_model`
+from, and end with the same master row (rowType 3) as the arrange list. The regions' positions are
+folder-relative, as in a take folder (confirmed in Logic: with the folder moved to bar 3, its regions start there, and
+that is the first bar Logic shows inside it). `session_model`
 opens these folders. None of the real projects contains one.
