@@ -20,7 +20,8 @@ from pathlib import Path
 
 from logicx.projectdata import ProjectData
 from logicx.session import audio_regions, session_model
-from logicx.takes import take_folders, playing_regions, playlists, sequence_kind
+from logicx.sequences import SequenceGraph
+from logicx.takes import take_folders, playing_regions, playlists
 
 ROOT = Path(__file__).resolve().parent
 PASS = 0
@@ -64,7 +65,8 @@ ok([(t["lane"], t["name"], t["take_number"]) for t in f["takes"]] ==
 ok(f["active"] == {"kind": "take", "lane": 3, "letter": None}, f"b01: take3 lane active ({f['active']})")
 ok(not f["has_comp"] and f["comps"] == [], "b01: no comp yet")
 ok([(r["file"], r["position_tick"]) for r in playing_regions(f)] == [("take3.wav", 0)], "b01: plays take3")
-ok(sequence_kind(alt(1), f["child_seq"]) == "take_folder", "b01: child sequence classified as take folder")
+_g = SequenceGraph(alt(1))
+ok([_g.kind(p) for p in _g.arrange.placements] == ["take_folder"], "b01: the one placement is a take folder")
 
 # --- b02: Quick Swipe -> Comp A on a comp lane, sections cut sample-exact -------------
 f = one_folder(alt(3))

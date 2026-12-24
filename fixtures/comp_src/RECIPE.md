@@ -19,13 +19,14 @@ thing, so a byte diff between consecutive steps isolates what that change writes
   in the new alternative and **⌘S**. (Separate *Save As* bundles also work if easier.)
 - Change only what the step says. Don't move the playhead/zoom more than needed (harmless, but noisier).
 
-## Status (2026-10-15)
-- **Done** (made by driving Logic 12.2): the audio take-folder chain, realised as
-  `fixtures/TAKES3.logicx` b00–b07 (takes on 3 tracks, then packed — packing 3 regions stacked on
-  ONE track only keeps one take, captured separately as `fixtures/TAKES.logicx` a00–a01). Decoded in
-  `PROJECTDATA_FORMAT.md` §41 / `logicx.takes`.
-- **Pending**: §2 MIDI take folders, §3 Track Alternatives, and an extra step on TAKES3: take-folder
-  menu ▸ **Unpack to Track Alternatives** (Logic's own folder→alternatives conversion).
+## Status (2026-12-22)
+- **Done**: the audio take-folder chain, realised as `fixtures/TAKES3.logicx` b00–b07 (takes on 3 tracks,
+  then packed; packing 3 regions stacked on ONE track keeps a single take, captured separately as
+  `fixtures/TAKES.logicx` a00–a01). Decoded in `PROJECTDATA_FORMAT.md` §41 / `logicx.takes`.
+- **Decoded without a control**: Track Alternatives, from real sessions (§42.3). §3 below is still wanted
+  as Logic-made ground truth for the writer.
+- **No longer needed** (2026-12-23): §2, §3 and §4 are covered by `fixtures/logic_saves/` and by the probes of
+  `tools/build_validation.py` (`PROJECTDATA_FORMAT.md` §42.4, §42.7-§42.10).
 
 ## 1. `TAKES.logicx` — audio take folder + Quick Swipe comping (original plan; see Status)
 | alternative | do exactly this |
@@ -58,3 +59,15 @@ thing, so a byte diff between consecutive steps isolates what that change writes
 
 Drop the three bundles into `fixtures/` (or tell me where they are). What each pair proves is
 recorded in `PROJECTDATA_FORMAT.md` §41 once decoded, and `DONORS.md` lists them as control sessions.
+
+## 4. `REGIONS.logicx` — small unknowns (one audio track, `take1.wav` at bar 1)
+| alternative | do exactly this |
+|---|---|
+| `r00_plain` | The region as imported. |
+| `r01_fadein` | Region inspector ▸ **Fade In = 250**. |
+| `r02_fadeout` | **Fade Out = 750** (keep the fade in). |
+| `r03_mute` | Mute the region. |
+| `r04_gain` | Unmute; region **Gain = +3 dB**. |
+| `r05_folder` | Functions ▸ Folder ▸ **Pack Folder** (a plain folder, not a take folder). |
+
+Also, from `TAKES3` b06: take-folder menu ▸ **Unpack to Track Alternatives**.

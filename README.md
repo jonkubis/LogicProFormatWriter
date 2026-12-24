@@ -51,6 +51,14 @@ encodings, the audio-region and MIDI-note layouts, and the track-synthesis delta
 - **Track synthesis from scratch** — arbitrary *M* software-instrument + *N* audio tracks, named,
   each carrying its own regions, in a single `synthesize_av_region_bundle()` call. No need for a
   per-layout donor session.
+- **Reading sessions** — `session_model(pd)` returns what actually plays (audio + MIDI regions with sub-tick
+  positions, fades, gain, mute, transpose and loops, tempo, meter, markers), plus take folders, Quick Swipe comps and Track Alternatives as
+  DAW-neutral playlists.
+- **Writing playlists** — `write_take_folder()` / `write_track_alternatives()` turn playlists (e.g. from a
+  Pro Tools track) into a Logic take folder with comps, or into track alternatives, fades, crossfades and clip gain included. MIDI playlists work too (as takes or
+  alternatives; Logic has no MIDI comps). Take
+  folders match Logic's own saves record for record; track alternatives
+  match Logic's *Unpack to Track Alternatives*; both open correctly in Logic.
 - **Native 44.1 and 48 kHz**, mono or stereo.
 - **Apple Lossless (ALAC/CAF)** — optional `lossless=True` (CLI `--alac`) re-encodes stems to ALAC
   in `.caf` containers, which Logic plays natively: lossless. Ratio depends on bit depth —
@@ -112,6 +120,12 @@ logicx/                 the importable package (pip-installable)
   __init__.py           public API: export_beatmap, ProjectData, TimeMap, synthesize_* …
   projectdata.py        the .logicx parser/writer + all synthesis + the CLI (main)
   midimap.py            stdlib Standard-MIDI-File reader (tempo/meter/markers/notes + CC#119 head/tail)
+  inspect.py            read-only decoders for every record type (`python -m logicx.inspect <session>`)
+  sequences.py          region placements + the sequence graph (what plays, what does not)
+  session.py            session_model(): the DAW-neutral view of a session
+  takes.py              take folders, comps, track alternatives -> playlists
+  playlist_writer.py    playlists -> take folder / track alternatives
+  edit.py               in-place mixer edits
   data/                 ★ generated donor seeds (regenerate via ../bake_seeds.py)
 bake_seeds.py           regenerates logicx/data/ from the donor fixtures   ← reconstitution
 DONORS.md               donor provenance + Logic recipes                    ← reconstitution

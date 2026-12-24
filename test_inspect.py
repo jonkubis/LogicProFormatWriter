@@ -169,7 +169,7 @@ def _cc(pos, ctrl, val):
     return bytes(e)
 
 
-qbody = _cc(100, 1, 64) + _cc(200, 1, 80) + ProjectData._enc_note_event(0, 60, 100, 480, last=False) + lx._QSVE_TAIL
+qbody = _cc(100, 1, 64) + _cc(200, 1, 80) + ProjectData._enc_note_event(0, 60, 100, 480, last=False) + ProjectData.NOTE_QSVE_TAIL
 q = bytearray(0x24 + len(qbody))
 q[0:4] = b"qSvE"
 _s2.pack_into("<H", q, 0x06, 0x17)
@@ -243,26 +243,6 @@ ok([c for c in cg if c["slot"] == 12][0]["cables"] == [], "§19.2 unreferenced o
 # a ref that resolves to no object is dropped (not a live edge)
 ok(lx.environment_cables(_PD([_ivne(8, 4, ref1=999)]))[0]["cables"] == [],
    "§19.2 an unresolved ref is not reported as a cable")
-
-# --- §39 §17.2 gRuA take/comp groups (synthetic) ------------------------------
-def _grua_take(group, sub, mode=1, take_ix=3):
-    raw = bytearray(0x24 + 0x120)
-    raw[0:4] = b"gRuA"
-    _s2.pack_into("<I", raw, 0x08, 5 << 18)
-    _s2.pack_into("<H", raw, 0x24 + 0x4a, 0)         # name len 0 -> name_end = 0x24+0x4c
-    ne = 0x24 + 0x4c
-    raw[ne + 0x21] = mode
-    _s2.pack_into("<H", raw, ne + 0x30, take_ix)
-    _s2.pack_into("<I", raw, ne + 0x34, group)
-    _s2.pack_into("<I", raw, ne + 0x38, sub)
-    return _R(b"gRuA", bytes(raw))
-
-
-rt = lx.region_takes(_PD([_grua_take(0x1234, 2), _grua_take(0, 0), _grua_take(0x1234, 3)]))
-ok(len(rt) == 2, f"§17.2 only take-group regions are returned (2 of 3) ({len(rt)})")
-ok({r["take_group"] for r in rt} == {0x1234}, "§17.2 sibling regions share take_group id")
-ok(sorted(r["take_sub"] for r in rt) == [2, 3], f"§17.2 take_sub indexes decoded ({[r['take_sub'] for r in rt]})")
-ok(all(r["take_index"] == 3 and r["region_mode"] == 1 for r in rt), "§17.2 region_mode + take_index decoded")
 
 # --- §40 §16.2 UCuA plugin identity (synthetic native + AU + garbage gate) ----
 def _ucua(strip, slot, kind, name, ctag, atype=b"\x00\x00\x00\x00", subtype=b"\x00\x00\x00\x00",

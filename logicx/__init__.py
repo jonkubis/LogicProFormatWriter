@@ -13,9 +13,10 @@ Quick start:
     from logicx import export_beatmap
     export_beatmap("song.mid", ["drums.mp3", "bass.wav", "vox.aif"], "out.logicx")
 """
-from . import midimap, projectdata, alac, inspect, edit, session, takes
+from . import midimap, projectdata, alac, inspect, edit, sequences, session, takes, playlist_writer
 from .session import session_model
-from .takes import take_folders, playlists
+from .takes import take_folders, track_alternatives, playlists, alternative_playlists
+from .playlist_writer import clear_track, write_take_folder, write_track_alternatives
 from .midimap import MidiMap, parse_file as parse_midi
 from .projectdata import (
     ProjectData, TimeMap, IdGen,
@@ -39,6 +40,7 @@ __all__ = [
     "synthesize_track_region_bundle", "synthesize_audio_tracks",
     "export_logicx", "export_all_multi", "export_av_multi", "export_midi_multi",
     "convert_bundle_to_alac", "wav_lfua_to_caf",
-    "session_model", "take_folders", "playlists",
-    "midimap", "projectdata", "alac", "inspect", "edit", "session", "takes",
+    "session_model", "take_folders", "track_alternatives", "playlists", "alternative_playlists",
+    "clear_track", "write_take_folder", "write_track_alternatives",
+    "midimap", "projectdata", "alac", "inspect", "edit", "sequences", "session", "takes", "playlist_writer",
 ]

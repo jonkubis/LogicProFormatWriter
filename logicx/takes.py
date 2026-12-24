@@ -1,273 +1,225 @@
 #!/usr/bin/env python3
-"""Take folders and Quick Swipe comps — read path (PROJECTDATA_FORMAT.md §41).
+"""Take folders, Quick Swipe comps and Track Alternatives — read path (§41–§42).
 
-Every `0x20` placement in a track's region list is a *sequence region*: its `+0x20` link
-(/4) names a CHILD sequence (the qeSM / qSvE / karT records whose idx@0x08 = child << 18).
-The child is one of three things:
+TAKE FOLDER. A `0x20` placement whose child sequence is a mini-arrangement of LANES (karT
+rows): rowType 1 = take lane, 6 = comp lane. Lane placements are FOLDER-RELATIVE; placement
+flag 0x10 = not audible. A comp SECTION is its own gRuA cut from the source take (trim/length
+are the section), named after the comp; tail+0x6a = the source take's id, which the take
+itself carries at tail+0x6e. So a comp is a list of clips — a Pro Tools comp playlist — and
+each take lane is an alternate playlist.
 
-  * a MIDI region         — the child qSvE holds note / controller events;
-  * an automation holder  — the child qeSM is named '*Automation' (these placements live
-                            in the automation root sequence, not a track's region list);
-  * a TAKE FOLDER         — the child is a mini-arrangement whose "tracks" are LANES.
-
-Take-folder anatomy (proven on controlled saves, `fixtures/TAKES3.logicx` alternatives):
-
-  lane rows    karT records under the child idx, in order; header +0x12 = 0-based lane
-               index; rowType raw[0x24]: 1 = take lane, 6 = comp lane; raw[0x27] bit 0x08 =
-               lane inactive; a header+0x12 == 0x7fffffff stub ends the list.
-  lane content 0x24 audio placements whose trk byte = lane (1-based). Positions are
-               FOLDER-RELATIVE (34560 origin). +0x0c bit 0x10 = not audible (inactive take /
-               inactive comp).
-  takes        ordinary gRuA regions (file_idx, region_k); tail+0x6e = the take's ID;
-               flags16_b low byte = the take number Logic displays ("3 - take1").
-  comps        one comp lane per comp (letter A, B, ... in lane order). Each comp SECTION is
-               a gRuA cut from the source take — trim/length are the section — named after
-               the comp ('Comp A', or the user's name); tail+0x6a = SOURCE TAKE ID (= the
-               take's own tail+0x6e id); tail+0x36 / tail+0x3e = section [start, end) in
-               absolute event ticks — a cache Logic rewrites when the folder moves, whose
-               origin shifts with the project start, so only its span is trusted.
-
-So a comp is literally a list of clips cut from the takes — the same thing as a Pro Tools
-comp playlist — and each take lane is a Pro Tools alternate playlist.
+TRACK ALTERNATIVES. The active alternative is simply what is on the arrange track. Each
+INACTIVE one is a row of a separate container sequence: the row repeats the track's UUID and
+channel, and its placements (song-absolute ticks) are that alternative's regions, take folders
+included. Every alternative's row, active or not, carries its number at raw +0x30 (1 = 'A'; 0 =
+the track has no alternatives) and its name through raw +0x58 / 4 = the index of a `qSxT` text
+record. One alternative = one Pro Tools playlist.
 """
 from __future__ import annotations
 
 import struct
 
 from .projectdata import _u32
-from .session import (REGION_ORIGIN, is_placement, _AUDIO_PLACE, _MIDI_PLACE,
-                      _grua_region, _lfua_filename, _region_records)
-
-LANE_TAKE, LANE_COMP = 1, 6           # karT rowType of a take-folder lane row
-INACTIVE = 0x10                       # placement +0x0c: lane/region not audible
-_LANE_STUB = 0x7FFFFFFF
+from .sequences import AUDIO_PLACE, INACTIVE, NONE, ROW_COMP, ROW_TRACK, SEQ_PLACE, SequenceGraph
+from .session import _placed_region, _region_records, _settings
 
 
 def _u16(b, o): return struct.unpack_from("<H", b, o)[0] if o + 2 <= len(b) else 0
 
 
-def iter_placements(raw):
-    """(offset, 80-byte event) for every region placement (0x20 / 0x24) in a qSvE record."""
-    ps = _u32(raw, 0x1c) or 0
-    bd = raw[0x24:0x24 + ps]
-    o = 0
-    while o + 0x50 <= len(bd):
-        if is_placement(bd, o):
-            yield o, bd[o:o + 0x50]
-            o += 0x50
+class _Context:
+    """Everything needed to turn a Placement into a region dict."""
+
+    def __init__(self, pd, graph=None):
+        self.pd, self.graph = pd, graph or SequenceGraph(pd)
+        self.grua, self.lfua = _region_records(pd)
+
+    def region(self, p):
+        s = self.graph.seqs.get(p.child)
+        out = {"kind": "midi", "child_seq": p.child, "position_tick": p.tick, "name": s.name if s else "",
+               "length_ticks": s.length_ticks if s else None, **_settings(p)}
+        if p.status == AUDIO_PLACE:
+            out = {"kind": "audio", "position_tick": p.tick, **_placed_region(self.pd, self.grua, self.lfua, p)}
+        out["active"] = not p.flags & INACTIVE
+        return out
+
+    def tail(self, p):
+        """Take/comp fields of an audio region, relative to its gRuA name end."""
+        gi = self.grua.get((p.file_index, p.region_k)) if p.status == AUDIO_PLACE else None
+        if gi is None:
+            return {}
+        raw = self.pd.records[gi].raw
+        nl = _u16(raw, 0x24 + 0x4a)
+        ne = 0x24 + 0x4c + nl + (nl & 1)
+        return {"take_number": _u16(raw, 0x28) & 0xFF, "take_id": _u16(raw, ne + 0x6e),
+                "source_take_id": _u16(raw, ne + 0x6a),
+                "abs_start": _u32(raw, ne + 0x36) or 0, "abs_end": _u32(raw, ne + 0x3e) or 0}
+
+
+def _letters(n):
+    """0 -> 'A', 25 -> 'Z', 26 -> 'AA' ..."""
+    s = ""
+    n += 1
+    while n:
+        n, r = divmod(n - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def _decode_folder(ctx, p):
+    seq = ctx.graph.seqs[p.child]
+    takes, comps, active = [], [], None
+    comp_rows = [r.number for r in seq.rows if r.kind == ROW_COMP]
+    for row in seq.rows:
+        ps = sorted(seq.on_row(row.number), key=lambda q: q.tick)
+        regs, tails = [ctx.region(q) for q in ps], [ctx.tail(q) for q in ps]
+        is_active = any(r["active"] for r in regs)
+        if row.kind == ROW_COMP:
+            sections = []
+            for r, t in zip(regs, tails):
+                # the [start,end) cache has a project-dependent origin, so only its span is used
+                span = t["abs_end"] - t["abs_start"] if t.get("abs_end") else None
+                sections.append({"start_tick": r["position_tick"],
+                                 "end_tick": r["position_tick"] + span if span else None,
+                                 "source_take_id": t.get("source_take_id"), "region": r})
+            names = sorted({r.get("name") for r in regs if r.get("name")})
+            letter = _letters(comp_rows.index(row.number))
+            comps.append({"lane": row.number, "letter": letter, "active": is_active,
+                          "name": names[0] if len(names) == 1 else names, "sections": sections})
+            if is_active:
+                active = {"kind": "comp", "lane": row.number, "letter": letter}
         else:
-            o += 4
+            t = tails[0] if tails else {}
+            takes.append({"lane": row.number, "take_id": t.get("take_id"), "take_number": t.get("take_number"),
+                          "name": regs[0].get("name", "") if regs else "", "active": is_active,
+                          "empty": not regs, "regions": regs})
+            if is_active and active is None:
+                active = {"kind": "take", "lane": row.number, "letter": None}
+    lane_of = {t["take_id"]: t["lane"] for t in takes if t["take_id"]}
+    for c in comps:                       # None = the source take was deleted from the folder
+        for s in c["sections"]:
+            s["source_lane"] = lane_of.get(s["source_take_id"])
+    return {"track": p.track, "position_tick": p.tick, "child_seq": p.child, "name": seq.name,
+            "length_ticks": seq.length_ticks, "muted": p.settings.muted, "expanded": bool(p.flags & 0x100), "has_comp": bool(comps),
+            "lanes": [{"lane": r.number, "kind": {ROW_TRACK: "take", ROW_COMP: "comp"}.get(r.kind, f"row{r.kind}"),
+                       "active": not r.inactive} for r in seq.rows],
+            "takes": takes, "comps": comps, "active": active}
 
 
-def child_link(ev):
-    """Child-sequence index of a 0x20 placement (+0x20 / 4), or None."""
-    v = _u32(ev, 0x20)
-    return None if v in (None, 0xFFFFFFFF) else v // 4
+def _folders_in(ctx, seq, row=None):
+    return [_decode_folder(ctx, p) for p in seq.placements
+            if (row is None or p.track == row) and ctx.graph.kind(p) == "take_folder"]
 
 
-def _sequences(pd):
-    """seq index -> {'qsves': [qSvE recs], 'qesm': rec, 'lanes': [karT recs]} (idx@0x08 >> 18).
-    A sequence index can own several qSvE records (e.g. a track's region list alongside other
-    event lists), so all of them are kept."""
-    seqs = {}
-    for r in pd.records:
-        if r.tag in (b"qSvE", b"qeSM", b"karT") and len(r.raw) >= 0x24:
-            s = seqs.setdefault((_u32(r.raw, 0x08) or 0) >> 18, {"qsves": [], "qesm": None, "lanes": []})
-            if r.tag == b"qSvE":
-                s["qsves"].append(r)
-            elif r.tag == b"qeSM":
-                s["qesm"] = s["qesm"] or r
-            else:
-                s["lanes"].append(r)
-    return seqs
+def take_folders(pd, graph=None) -> list:
+    """Every take folder in the ARRANGEMENT (folders inside inactive track alternatives are in
+    `track_alternatives`). Section and region ticks are folder-relative:
 
-
-def _seq_name(qesm):
-    if qesm is None:
-        return ""
-    n = qesm.raw[0x24 + 0x10] if len(qesm.raw) > 0x34 else 0
-    return qesm.raw[0x24 + 0x12:0x24 + 0x12 + n].decode("latin-1", "replace")
-
-
-def _lane_rows(seq):
-    """[{lane, kind, active}] from the child's karT lane rows (stub-terminated)."""
-    out = []
-    for r in seq["lanes"]:
-        li = _u32(r.raw, 0x12)
-        if li is None or li == _LANE_STUB or len(r.raw) <= 0x28:
-            continue
-        rt = r.raw[0x24]
-        kind = "take" if rt == LANE_TAKE else "comp" if rt == LANE_COMP else f"row{rt}"
-        out.append({"lane": li + 1, "kind": kind, "active": not (r.raw[0x27] & 0x08)})
-    return out
-
-
-def _grua_tail(raw):
-    """Take/comp fields of a gRuA, relative to its name end (§17 / §41)."""
-    nl = _u16(raw, 0x24 + 0x4a)
-    ne = 0x24 + 0x4c + nl
-    ne += ne & 1
-    return {"take_number": _u16(raw, 0x28) & 0xFF,          # flags16_b low byte
-            "in_take_folder": bool(_u16(raw, 0x28) & 0x1000),
-            "take_id": _u16(raw, ne + 0x6e),          # a take's own id (0 on comp sections)
-            "source_take_id": _u16(raw, ne + 0x6a),   # a comp section's source take id
-            "abs_start": _u32(raw, ne + 0x36) or 0,
-            "abs_end": _u32(raw, ne + 0x3e) or 0}
-
-
-def sequence_kind(pd_or_seqs, child):
-    """What a 0x20 placement's child sequence is: 'take_folder' | 'automation' | 'region'
-    (a MIDI region's content) | None (no such sequence)."""
-    seqs = pd_or_seqs if isinstance(pd_or_seqs, dict) else _sequences(pd_or_seqs)
-    s = seqs.get(child)
-    if not s:
-        return None
-    if _seq_name(s["qesm"]).startswith("*Automation"):
-        return "automation"
-    if s["qsves"] and any(l["kind"] in ("take", "comp") for l in _lane_rows(s)):
-        return "take_folder"
-    return "region"
-
-
-def is_take_folder(pd_or_seqs, child):
-    seqs = pd_or_seqs if isinstance(pd_or_seqs, dict) else _sequences(pd_or_seqs)
-    s = seqs.get(child)
-    return bool(s) and bool(s["qsves"]) and any(l["kind"] in ("take", "comp") for l in _lane_rows(s))
-
-
-def take_folders(pd) -> list:
-    """Every take folder in the arrangement, decoded:
-
-      [{track, position_tick, child_seq, name, expanded, has_comp,
+      [{track, position_tick, length_ticks, child_seq, name, muted, expanded, has_comp,
         lanes:  [{lane, kind: 'take'|'comp', active}],
         takes:  [{lane, take_id, take_number, name, active, empty, regions:[region]}],
         comps:  [{lane, letter, name, active,
                   sections:[{start_tick, end_tick, source_take_id, source_lane, region}]}],
-        active: {'kind': 'comp'|'take', 'lane': n, 'letter': 'A'|None} | None}]
-
-    region = {file, file_index, region_k, position_tick (folder-relative), trim_in_samples,
-    length_samples, name, active, fade_in, fade_out}. Section ticks are folder-relative."""
-    seqs = _sequences(pd)
-    grua, lfua = _region_records(pd)
-    out = []
-    for r in pd.records:
-        if r.tag != b"qSvE":
-            continue
-        for _o, ev in iter_placements(r.raw):
-            if ev[0] != _MIDI_PLACE:
-                continue
-            child = child_link(ev)
-            if child is None or not is_take_folder(seqs, child):
-                continue
-            out.append(_decode_folder(ev, child, seqs[child], grua, lfua, pd))
-    return out
-
-
-def _region(pd, grua, lfua, ev):
-    fi, k = _u32(ev, 0x2c) // 4, _u32(ev, 0x28)
-    gi = grua.get((fi, k))
-    li = lfua.get(fi)
-    reg = _grua_region(pd.records[gi].raw) if gi is not None else {}
-    tail = _grua_tail(pd.records[gi].raw) if gi is not None else {}
-    return {"file": _lfua_filename(pd.records[li].raw) if li is not None else None,
-            "file_index": fi, "region_k": k,
-            "position_tick": _u32(ev, 4) - REGION_ORIGIN,
-            "active": not (_u32(ev, 0x0c) & INACTIVE),
-            **reg, "_tail": tail}
-
-
-def _decode_folder(ev, child, seq, grua, lfua, pd):
-    lanes = _lane_rows(seq)
-    kind_of = {l["lane"]: l["kind"] for l in lanes}
-    by_lane = {}
-    for q in seq["qsves"]:
-        for _o, cev in iter_placements(q.raw):
-            if cev[0] == _AUDIO_PLACE:
-                by_lane.setdefault(_u16(cev, 0x14), []).append(_region(pd, grua, lfua, cev))
-    folder_abs = _u32(ev, 4) - REGION_ORIGIN               # folder start, song ticks
-
-    takes, comps, active = [], [], None
-    comp_lanes = sorted(l for l, k in kind_of.items() if k == "comp")
-    for lane in sorted(set(kind_of) | set(by_lane)):
-        regs = sorted(by_lane.get(lane, []), key=lambda r: r["position_tick"])
-        is_active = any(r["active"] for r in regs)
-        if kind_of.get(lane) == "comp":
-            letter = chr(ord("A") + comp_lanes.index(lane))
-            sections = []
-            for r in regs:
-                t = r.pop("_tail")
-                # the absolute [start,end) cache has a project-dependent origin (a project
-                # start offset shifts it), so only its DIFFERENCE is used
-                span = (t["abs_end"] - t["abs_start"]) if t.get("abs_end") and t.get("abs_start") else None
-                sections.append({"start_tick": r["position_tick"],
-                                 "end_tick": r["position_tick"] + span if span else None,
-                                 "source_take_id": t.get("source_take_id"), "region": r})
-            names = {s["region"].get("name") for s in sections}
-            comps.append({"lane": lane, "letter": letter, "active": is_active,
-                          "name": names.pop() if len(names) == 1 else sorted(n for n in names if n),
-                          "sections": sections})
-            if is_active:
-                active = {"kind": "comp", "lane": lane, "letter": letter}
-        else:
-            tails = [r.pop("_tail") for r in regs]
-            takes.append({"lane": lane, "take_id": tails[0]["take_id"] if tails else None,
-                          "take_number": tails[0]["take_number"] if tails else None,
-                          "name": regs[0].get("name") if regs else "", "active": is_active,
-                          "empty": not regs, "regions": regs})
-            if is_active and active is None:
-                active = {"kind": "take", "lane": lane, "letter": None}
-    lane_of_take = {t["take_id"]: t["lane"] for t in takes if t["take_id"]}
-    for c in comps:                       # None = the source take was deleted from the folder
-        for sct in c["sections"]:
-            sct["source_lane"] = lane_of_take.get(sct["source_take_id"])
-    return {"track": _u16(ev, 0x14), "position_tick": folder_abs, "child_seq": child,
-            "name": _seq_name(seq["qesm"]),
-            "expanded": bool(_u32(ev, 0x0c) & 0x100), "has_comp": bool(_u32(ev, 0x0c) & 0x00200000),
-            "lanes": lanes, "takes": takes, "comps": comps, "active": active}
+        active: {'kind': 'comp'|'take', 'lane': n, 'letter': 'A'|None} | None}]"""
+    ctx = _Context(pd, graph)
+    return [_decode_folder(ctx, p) for p in ctx.graph.arranged() if ctx.graph.kind(p) == "take_folder"]
 
 
 def playing_regions(folder) -> list:
-    """What the folder actually plays, as plain regions on the folder's track at ABSOLUTE
-    song ticks: the active comp's sections, else the active take's regions."""
+    """What the folder plays, as plain regions on the folder's track at song ticks: the active
+    comp's sections, else the active take's regions."""
     a = folder.get("active")
     if not a:
         return []
     if a["kind"] == "comp":
-        comp = next(c for c in folder["comps"] if c["lane"] == a["lane"])
-        regs = [s["region"] for s in comp["sections"]]
+        regs = [s["region"] for c in folder["comps"] if c["lane"] == a["lane"] for s in c["sections"]]
     else:
-        regs = next(t for t in folder["takes"] if t["lane"] == a["lane"])["regions"]
-    out = []
-    for r in regs:
-        q = {k: v for k, v in r.items() if k != "active"}
-        q.update(track=folder["track"], position_tick=folder["position_tick"] + r["position_tick"],
-                 take_folder=folder["child_seq"], comp=a["letter"], lane=a["lane"])
-        out.append(q)
+        regs = [r for t in folder["takes"] if t["lane"] == a["lane"] for r in t["regions"]]
+    return [{**{k: v for k, v in r.items() if k != "active"}, "track": folder["track"],
+             "position_tick": folder["position_tick"] + r["position_tick"],
+             "muted": folder["muted"] or r["muted"], "take_folder": folder["child_seq"], "comp": a["letter"], "lane": a["lane"]}
+            for r in regs]
+
+
+def _clip(r, base=0):
+    keys = ("kind", "file", "file_index", "trim_in_samples", "length_samples", "name", "fade_in", "fade_out",
+            "in_curve", "out_curve", "fade_out_type", "muted", "gain_db", "transpose", "fine_tune", "looped", "loop_ticks",
+            "length_ticks", "velocity_offset", "dynamics_percent")
+    out = {k: r[k] for k in keys if k in r}
+    out["position_tick"] = base + r["position_tick"]
+    if r.get("kind") == "midi":
+        out["child_seq"] = r["child_seq"]
     return out
 
 
 def playlists(folder) -> list:
-    """DAW-neutral playlists of one take folder — the Pro Tools view: one playlist per take
-    lane and one per comp, each a list of clips at ABSOLUTE song ticks. `main` marks the one
-    Logic is playing (the PT main playlist); the rest are alternates."""
-    a = folder.get("active") or {}
-    base = folder["position_tick"]
-    out = []
+    """One take folder as DAW-neutral playlists (the Pro Tools view): one per comp and one per
+    non-empty take, clips at song ticks. `main` marks the one Logic plays."""
+    a, base, out = folder.get("active") or {}, folder["position_tick"], []
     for c in folder["comps"]:
         out.append({"name": c["name"] if isinstance(c["name"], str) else f"Comp {c['letter']}",
                     "kind": "comp", "letter": c["letter"], "main": a.get("lane") == c["lane"],
-                    "clips": [{**_clip(s["region"]), "position_tick": base + s["start_tick"]}
-                              for s in c["sections"]]})
+                    "clips": [_clip(s["region"], base) for s in c["sections"]]})
     for t in folder["takes"]:
-        if t["empty"]:
-            continue
-        out.append({"name": t["name"], "kind": "take", "take_number": t["take_number"],
-                    "main": a.get("lane") == t["lane"],
-                    "clips": [{**_clip(r), "position_tick": base + r["position_tick"]} for r in t["regions"]]})
+        if not t["empty"]:
+            out.append({"name": t["name"], "kind": "take", "take_number": t["take_number"],
+                        "main": a.get("lane") == t["lane"], "clips": [_clip(r, base) for r in t["regions"]]})
     return out
 
 
-def _clip(r):
-    return {"file": r.get("file"), "file_index": r.get("file_index"),
-            "trim_in_samples": r.get("trim_in_samples"), "length_samples": r.get("length_samples"),
-            "name": r.get("name"), "fade_in": r.get("fade_in", 0), "fade_out": r.get("fade_out", 0)}
+def _alternative_names(pd):
+    """qSxT index -> text. Payload +0x10 = text offset; the text is NUL-terminated ASCII."""
+    out = {}
+    for r in pd.records:
+        if r.tag == b"qSxT" and len(r.raw) > 0x38:
+            off = 0x24 + (_u32(r.raw, 0x34) or 0)
+            out[(_u32(r.raw, 0x08) or 0) >> 18] = r.raw[off:].split(b"\0", 1)[0].decode("latin-1", "replace")
+    return out
+
+
+def track_alternatives(pd, graph=None) -> list:
+    """Tracks that have alternatives, each with ALL of them (the active one included), in
+    Logic's own order:
+
+      [{track, uuid, channel,
+        alternatives: [{number, name, active, regions:[region], take_folders:[folder]}]}]
+
+    Regions are at song ticks; an alternative's regions list holds its plain audio/MIDI regions
+    and its take folders are decoded separately."""
+    ctx = _Context(pd, graph)
+    box = ctx.graph.alternatives_container()
+    if box is None:
+        return []
+    names = _alternative_names(pd)
+
+    def one(seq, row, track, active):
+        regs = [ctx.region(p) for p in sorted(seq.on_row(row.number), key=lambda q: q.tick)
+                if p.status == AUDIO_PLACE or ctx.graph.kind(p) == "region"]
+        folders = _folders_in(ctx, seq, row.number)
+        for f in folders:
+            f["track"] = track
+        link = None if row.name_link == NONE else row.name_link // 4
+        return {"number": row.alternative, "name": names.get(link, ""), "active": active,
+                "regions": regs, "take_folders": folders}
+
+    by_uuid = {}
+    for row in box.rows:
+        by_uuid.setdefault(row.uuid, []).append(row)
+    out = []
+    for row in ctx.graph.arrange.rows:
+        if row.uuid not in by_uuid:
+            continue
+        alts = [one(ctx.graph.arrange, row, row.number, True)]
+        alts += [one(box, r, row.number, False) for r in by_uuid[row.uuid]]
+        alts.sort(key=lambda a: a["number"])
+        out.append({"track": row.number, "uuid": row.uuid, "channel": row.channel, "alternatives": alts})
+    return out
+
+
+def alternative_playlists(entry) -> list:
+    """One track's alternatives as DAW-neutral playlists: one per alternative, clips at song
+    ticks with take folders resolved to what they play. `main` marks the active one."""
+    return [{"name": a["name"], "kind": "alternative", "main": a["active"],
+             "clips": sorted([_clip(r) for r in a["regions"]]
+                             + [_clip(r) for f in a["take_folders"] for r in playing_regions(f)],
+                             key=lambda c: c["position_tick"])} for a in entry["alternatives"]]

@@ -533,11 +533,11 @@ RE'd from **F4_midiregion**/**F5_region_moved** (empty region @bar1/@bar2) and *
   (we write 0) — **✅ Logic-validated 2026-05-30** (Jon: 3 notes + velocities 32/64/100 correct ⇒ +0x0a=0 is
   confirmed don't-care for display; the note encoding is proven end-to-end).
   **POSITION PATCHING BUILT:** `with_midi_region(..., region_tick=)` (CLI `@<tick>`) moves the region —
-  patches placement +0x04 (=34560+tick) + region qeSM +0x11c (=tick) + placement +0x0c (shifted ×0x100 per
-  4/4 bar, matching F4→F5); leaves track-cluster display caches to Logic. `TEST_midinotes_bar5.logicx`
+  patches placement +0x04 (=34560+tick) + region qeSM +0x11c (=tick); leaves track-cluster display caches to Logic. `TEST_midinotes_bar5.logicx`
   (region @bar5 via `TimeMap.from_project(F4).bar_to_tick(5)`, same 3 notes) — only 3 records change vs F4
   (placement qSvE + region qeSM + note qSvE) — **✅ Logic-validated 2026-05-30** (Jon: "perfect" — region at
-  bar 5 with notes intact; +0x0c handling correct).
+  bar 5 with notes intact). *Corrected 2026-12-23: it also added 0x100 per bar to the flags at +0x0c. Those do not
+  depend on the position; at bar 3 that set the Loop bit (§42.8).*
   **MIDI-FILE SOURCE BUILT:** `with_midi_file_region(template, midi, out, channel=, region_tick=)` + CLI
   `midifile` read notes from a Standard MIDI File and place them as a region. `midimap.py` now captures
   note-on/off pairs → `notes` + `rescaled_notes(ppq, channel)` (pairs by (chan,pitch), closes dangling at
@@ -999,7 +999,7 @@ A settled mixed base carries **TWO `qeSM`@0x040000**: a LARGER `'Untitled'` DECO
 ### 10.9.5 Content — audio regions + MIDI note regions, by ordinal
 Both placement-event types (audio `0x24`, MIDI `0x20`) share the REAL arrange container's EvSq. **The event's track field @0x14 = the 1-based position of the track in the `karT`@0x040000 arrange-row STREAM order** (RE'd from `F23_av`: its audio events carry track=5,6,7 = the audio rows' stream positions), NOT the per-type ordinal — and a synth bundle's tracks INTERLEAVE (Inst1,Audio1,Inst2,…), so map each target (by 1-based type ordinal) → arrange stream position.
 - **Audio regions**: `synthesize_audio_regions` (§10.7) unchanged; `audio_regions=[(audio_ordinal, wav, tick)]` mapped via `_audio_track_arrange_positions`.
-- **MIDI note regions** `synthesize_midi_regions(pd, [(inst_ordinal, notes, tick, name)], prototype=)`: clone a **5-record region group** (`tSxT`+`lytS`+`qeSM`+`karT`+`qSvE`) from a MIDI-region session (`F23_av`) at a FREE HIGH cluster index (`0x1200000`+ — the settled base fills all low clusters 0x0–0x118; a settled base assigns next-free high anyway), re-stamp idx@0x08 + the qeSM's lone channel ref (NAME-RELATIVE: at name_end+0xca, = 0x106 for the "Inst 1"-length name; shifts with `_set_region_name`, value preserved), fill the note qSvE (`build_note_qsve_payload`), set length@0x78 + start@0x11c. The `0x20` event: clone `F23_av`'s (preserves constants @0x0c/@0x1c/@0x24/@0x30/@0x34) + set @0x04=34560+tick, @0x10=channel slot (chan>>16), @0x14=arrange position, @0x20=region cluster, @0x30 += (tick//3840)*0x100; graft before the EvSq body. The prototype region is found VIA the first 0x20 event (distinguishes a MIDI region from audio's 0x24).
+- **MIDI note regions** `synthesize_midi_regions(pd, [(inst_ordinal, notes, tick, name)], prototype=)`: clone a **5-record region group** (`tSxT`+`lytS`+`qeSM`+`karT`+`qSvE`) from a MIDI-region session (`F23_av`) at a FREE HIGH cluster index (`0x1200000`+ — the settled base fills all low clusters 0x0–0x118; a settled base assigns next-free high anyway), re-stamp idx@0x08 + the qeSM's lone channel ref (NAME-RELATIVE: at name_end+0xca, = 0x106 for the "Inst 1"-length name; shifts with `_set_region_name`, value preserved), fill the note qSvE (`build_note_qsve_payload`), set length@0x78 + start@0x11c. The `0x20` event: clone `F23_av`'s (preserves constants @0x0c/@0x1c/@0x24/@0x30/@0x34) + set @0x04=34560+tick, @0x10=channel slot (chan>>16), @0x14=arrange position, @0x20=region cluster (*corrected 2026-12-23: @0x30 stays as it is. Adding the bar number there changed the region's Dynamics, §42.8*); graft before the EvSq body. The prototype region is found VIA the first 0x20 event (distinguishes a MIDI region from audio's 0x24).
 - **THE UNIFIED CALL** `synthesize_av_region_bundle(template, out, *, instruments=M, audio=N, midi_regions=, audio_regions=, prototype_bundle=, midi_prototype_bundle=, inst_ref1/2_bundle=, audio_ref_bundle=, inst_names=, audio_names=, stereo=, seed=)` — M inst + N audio tracks + MIDI notes on instruments + audio regions on audio, ONE call. **✅ Logic-validated** `TEST_av_full.logicx` (2 inst w/ Lead/Bass/Stab notes + 2 audio w/ 047/048/049 regions). `test_av_bundle.py` (36 assertions). Reference differentials: `fixtures/midi test/mixed_template{,+ 1 inst,+ 2 inst,+ 1 audio}`; MIDI-region prototype `templates/F23_av.logicx`; audio-region prototype any ≥1-region session (`F21`/`F18`).
 
 ## 11. Fixture map (`fixtures/`, all Logic 12.0.1, base = `F0_baseline` unless noted)
@@ -1975,6 +1975,8 @@ preset filenames read end-to-end; OCuA mirror + ranges confirmed on non-default 
 
 ## 36. qSvE event stride table (extends §3 / §20)
 
+> **Superseded by §42.9:** event length follows from the continuation words, not from this table.
+
 A role-0x17 `qSvE` payload is a sequence of **variable-size typed events** + the 16-byte tail. The
 event SIZE is keyed by the status byte `@ev+0x00` and, for notes, the format byte `@ev+0x01`:
 
@@ -2410,7 +2412,7 @@ Population: 3 rpyH per file × 878 (Automatic / MIDI Controls / GM Drum).
 Comp → switch comp → rename → move → Flatten) and `fixtures/TAKES.logicx` (3 stacked regions →
 single-take pack). Source audio = `fixtures/comp_src/take1/2/3.wav` (220/330/440 Hz, 4 bars @120,
 44.1 kHz). Each pair diffed with `tools/altdiff.py`; the model was then validated on real sessions
-(session C: 13 folders / 106 sections; session B2: 31 folders). Decoder: `logicx.takes`;
+(session C: 13 folders / 106 sections; session B2: 35 folders). Decoder: `logicx.takes`;
 tests: `test_takes.py` (30 assertions, incl. "Logic's own Flatten == our decoded comp").*
 
 ### 41.1 Every `0x20` placement is a *sequence region*
@@ -2421,9 +2423,13 @@ with `idx@0x08 = child << 18`). The child is one of:
 |---|---|
 | MIDI region content | child `qSvE` holds note/controller events (§36) |
 | automation holder | child `qeSM` is named `*Automation` (these placements sit in the automation root sequence) |
-| **take folder** | child has lane `karT` rows of rowType 1/6 (§41.3) |
+| **take folder** | child has lane `karT` rows: any of rowType 6, or all on the folder's own channel (§41.3) |
+| plain folder | child rows are tracks with channels of their own (inferred: none exists in the corpus) |
 
-The child link resolves **527/527** `0x20` placements on session B2 and reaches **318/318** note
+**Only `classId@0x06 == 0x17` records belong to this tree.** Other classes reuse the same index
+numbers (class 0x16 also has an "Untitled" set at index 1), so an index alone is ambiguous.
+
+The child link resolved every `0x20` placement checked on session B2 and reaches **318/318** note
 sequences. This replaces `+0x08` as the MIDI content link (`+0x08` is 0 on synthesized regions,
 e.g. F4b) and closes the old "MIDI linking ~84%" item: the rest were folders and automation, not
 unlinked regions. Placement `+0x0c` bit `0x400` is set on ordinary MIDI regions too — it is **not**
@@ -2433,20 +2439,22 @@ an automation marker.
 | off | sz | field |
 |---|---|---|
 | +0x00 | 4 | status `0x20` (sequence region) / `0x24` (audio region) |
-| +0x04 | 4 | position = 34560 + tick (in a take folder: **folder-relative**) |
-| +0x0c | 4 | flags: `0x80000000` selected, `0x00000100` folder expanded, `0x00200000` folder has a comp, **`0x10` not audible** (inactive take / inactive comp lane) |
+| +0x02 | 2 | **sub-tick fraction**, /65536 (§42.1) |
+| +0x04 | 4 | position = 34560 + whole tick; below 34560 for a region starting before bar 1. In a take folder: **folder-relative** |
+| +0x0c | 4 | flags: `0x80000000` selected, `0x00000100` folder expanded, **`0x10` inactive take / comp lane** (also set on 15% of arrange regions, where it is NOT mute, §42.7). `0x00200000` is NOT "has a comp": it is set on 5 of 236 folders with an active comp |
 | +0x10 | 4 | channel object = ivnE slot × 4 (all lanes of a folder use the parent track's) |
 | +0x14 | **2** | **track (u16)** — real sessions exceed 64 (session B2: 139); in a take folder = lane |
-| +0x17 / +0x37 | 1 / 1 | constant word tags `0x89` / `0x8a` — the reliable placement anchor (2183/2183 over 70 sessions) |
+| +0x17 / +0x37 / +0x47 | 1 each | constant word tags `0x89` / `0x8a` / `0x89` (audio) or `0x88` (sequence) — with the status byte, the only safe placement test (§42.1) |
 | +0x20 | 4 | child sequence × 4 (`0xFFFFFFFF` = none) |
 | +0x28 | 4 | **region number k** within the file's region cluster (audio) |
 | +0x2c | 4 | file index × 4 (audio) |
-| +0x42 / +0x43 / +0x48 | 1/1/4 | comp crossfades: `+0x42 0x80` crossfade-in (active comp only), `+0x43 0x05` on non-final sections, `+0x48` = `0x14` non-final / `0x0a` final |
+| +0x42 … +0x4f | | region fades and crossfades (§42.7) |
 | +0x44 | 4 | word tag: `0x88000000` sequence region, `0x89000000` audio |
 
 An audio placement resolves to **`gRuA(idx = file << 18, ordinal = k << 16)`** — 100% on 3 real
 sessions, all within file bounds; `(k−1)` misses. Resolving on the file index alone (as
-`session_model` did before) picks an arbitrary sibling: 341/451 regions of session C were wrong.
+`session_model` once did) picks an arbitrary sibling, which gave the wrong trim or length for 186
+of 451 regions of session C and 810 of 1287 of session B2.
 
 ### 41.3 Take-folder anatomy
 The folder is a `0x20` placement on the track; its child sequence is a mini-arrangement whose
@@ -2459,13 +2467,14 @@ The folder is a `0x20` placement on the track; its child sequence is a mini-arra
 - **Lane content** — `0x24` placements with track = lane, folder-relative positions.
 - **Takes** — ordinary regions; gRuA `tail+0x6e` = **take ID**; `flags16_b` low byte = the take
   number Logic displays (`3 - take1`).
-- **Comps** — one comp lane per comp; **letter = order among comp lanes** (A, B, …), stable across
-  renames. Each **section is a separate gRuA cut from the source take** (its trim/length *are* the
+- **Comps** — one comp lane per comp; letter = order among comp lanes (A, B, …), stable across
+  renames. This matches 385 of 410 default-named real comps; the rest are probably folders where an
+  earlier comp was deleted. Each **section is a separate gRuA cut from the source take** (its trim/length *are* the
   section), named after the comp (`Comp A`, or the user's name — Rename Comp renames every section
   region); `tail+0x6a` = **source take ID**; `tail+0x36` / `tail+0x3e` = section `[start, end)` in
   absolute event ticks — a cache rewritten when the folder moves, whose origin shifts with the
-  project start (session C: +3840), so only its span is trusted. Sections abut exactly: start + length
-  (at the real tempo) = next start, on every real section checked.
+  project start (session C: +3840), so only its span is trusted. Most neighbouring sections abut to the
+  sample (6785 of 7843 joins over 706 files); the others leave a real gap or overlap.
 - **Active comp/take** is redundant in four places that flip together: placement `+0x0c` bit `0x10`,
   gRuA `flags16_b` bit `0x0200`, lane `karT` raw`[0x27]`/`[0x4f]`, and the crossfade markers.
 - gRuA `flags16_b` bit `0x1000` = region belongs to a take folder; `tail+0x21` regionMode = 1 there.
@@ -2500,12 +2509,177 @@ each folder plays on its own track.
   region is a comp section". `tail+0x6a` / `tail+0x6e` ("minorParams") are the source / own take IDs.
 - **§40 lFuA `EVAW+0x34` "smallCount"** = the **number of regions referencing the file** (1→2→3 as
   comp sections were cut from it).
-- **§3 / `session.py` placement scan**: the track is a u16 and the `track < 64` filter dropped
-  every region on higher tracks — on session B2 `session_model` went from 370 to **928** audio
-  regions and from 268 to **318/318** linked note regions once anchored on the word tags.
+- **§3 / `session.py` placement scan**: the track is a u16; the old `track < 64` filter dropped every
+  region on higher tracks. That fix was itself incomplete in both directions; see §42.1–§42.2.
 
-### 41.6 Not yet characterized (needs more controlled saves)
-**Track Alternatives** (Logic 10.5+ per-track playlists — no control yet), **MIDI take folders**,
-**Unpack to Track Alternatives**, multitrack / grouped-track comps (seen in session C: Audio 3+4 and
-7+8 swiped together), and the **write path** (synthesizing folders/comps/alternatives from PT
-playlists — needs Logic validation of the output).
+
+## 42. Sub-tick positions, what actually plays, Track Alternatives, and the playlist writer
+
+*Provenance: 706 unique `ProjectData` files (real sessions, all Logic versions at hand). Code:
+`logicx.sequences` (placements + sequence graph), `logicx.takes`, `logicx.playlist_writer`; tests:
+`test_playlists.py`, `test_takes.py`.*
+
+### 42.1 Positions have a sub-tick fraction
+Bytes **`+0x02..03` of a placement are the fractional part of its tick** (u16 / 65536). Proof that does
+not depend on the parser: where neighbouring comp sections join, `start + length` must land on the
+next start. Over 6552 joins involving a fraction the median error is **0.28 samples with the fraction
+and 5.02 without it**.
+
+An earlier version of this decoder required `+0x01..03 == 0` and `position ≥ 34560`. That silently
+dropped every region off the tick grid or starting before bar 1: **28,706 audio and 1,225 sequence
+placements, in 447 of 706 files**. The check that "validated" it used the same condition. Test for a
+placement with the status byte and word tags only.
+
+### 42.2 What plays
+Sequence **1** is the arrange track list. A region plays only if it is reachable from there: a plain
+region, or the active comp/take of a take folder. Everything else in the file is one of:
+
+| sequence | holds |
+|---|---|
+| 0 | Logic's `TRASH` list |
+| 2 (`Automation` / `Track Automation Root Folder`) | one `0x20` placement per track automation holder |
+| `Track Alternatives` | the regions of **inactive** track alternatives (§42.3) |
+
+Scanning every `qSvE` for regions therefore overcounts. With both corrections session B2 has **1283**
+playing audio regions and all 318 note regions linked; session C has 405.
+
+### 42.3 Track Alternatives
+The **active** alternative has no special storage: it is what is on the arrange track. Each
+**inactive** one is a `karT` row of the `Track Alternatives` sequence, which nothing references:
+
+- row raw `0x3c` (UUID) and `0x2c` (channel) repeat the owning arrange track's. Rows of deleted tracks
+  can remain;
+- placements with track = row number are its regions, at **song** ticks, take folders included.
+
+On both the arrange row and the container rows:
+
+| raw off | sz | field |
+|---|---|---|
+| 0x30 | 2 | **alternative number**, 1 = A, 2 = B, …; Logic's order. 0 = the track has no alternatives |
+| 0x32 | 2 | the per-track state of §18.2, unrelated |
+| 0x58 | 4 | **name link** = 4 × index of a `qSxT` record |
+
+`qSxT` name record (class 0x20, `idx = link << 16`, the last records of the file): payload `+0x00` and
+`+0x14` = payload size, `+0x10` = text offset (`0x62`), text = NUL-terminated ASCII padded to an even size.
+
+Evidence: 239 alternative rows in 41 files, all with a name link; in the 164 checked individually, UUID
+and channel both matched an arrange track every time. Across 935 saves and backups, 16 alternatives
+were seen both active and inactive: 12 hold an **identical region set in both roles**, 1 matches but is
+empty, 3 differ (editing between saves would explain it; not proven).
+
+### 42.4 Writing playlists into Logic
+`write_track_alternatives(pd, track, playlists)` makes one alternative per playlist: the lossless
+mapping for Pro Tools playlists. `write_take_folder(pd, track, playlists)` makes one take lane per
+playlist, plus comp lanes for playlists marked `kind="comp"`; a comp clip must be a cut of one of the
+takes. Both take the shape that `takes.playlists` / `takes.alternative_playlists` return.
+
+Measured against Logic: from Logic's own save *before* packing (`TAKES3` 000) the writer produces the
+same records, in the same order, as Logic's saves *after* packing (001) and after comping (004). What
+differs is ids, timestamps, object serials, selection/view state, an edit-history marker (`0x8c` bytes)
+and placement `+0x1c` on one section. New sequences need no gnoS registry row (§10.7).
+
+**Opened in Logic (2026-12-22/23).** Three written bundles were opened by hand and reported OK: a take folder
+with three takes and two comps, a track with three alternatives, and both in one project.
+
+**Compared with Logic's own conversions** (`fixtures/logic_saves/`, saved in Logic 2026-12-23):
+- `UNPACK`: Logic's *Unpack to Track Alternatives* on a folder of three takes and two comps. The former active comp
+  becomes the active alternative, numbered last; the rest are numbered from A. Writing the same playlists with
+  `write_track_alternatives` gives identical rows, numbers, name links, placements and fades. Logic adds an
+  empty `qSxT` 0, sets row flag raw `0x4f` = `0x18`, and gives each region an empty `RBA Sequence` (region
+  automation) through placement `+0x20`; none of these is needed to open.
+- `MIDITAKES`: *Pack Take Folder* on MIDI regions is built exactly like an audio one, with `0x20` region placements on the
+  lanes and no comp lanes. In each region's `qeSM`, counted from the end of its name: `0xcc` = channel, `0xd4` =
+  minus the row number (s16), `0xd8` = 4 × the parent sequence (38,148 of 38,148 real regions). Written lanes match.
+
+A folder's own `qeSM` holds its length at name end `+0x3c` and its position at `+0xe0`, like a MIDI region's.
+
+### 42.5 Open
+- Whether Logic crops what a take folder plays to the folder's own length (42 of 187 real folders are shorter than
+  their takes), whether regions in a plain folder count from the folder's start as in a take folder, and which
+  note byte is the note's mute: `validate_in_logic/` 10-12 are built to answer these.
+- MIDI placement byte `0x33` (5, 6, 7, 11, 15 occur): 6 and 11 change nothing visible in Logic.
+- Placement `0x0c` bits `0x10` (outside take folders), `0x2000`, `0x80000`, `0x200000`, `0x10000000`,
+  `0x20000000`, `0x38` bit `0x10` and `gRuA` payload `0x26` = 1: occur in real files, change nothing visible in Logic.
+
+### 42.6 How much of the format is decoded
+`tools/coverage.py` now separates bytes we can **interpret** from blocks we can only **identify**. Over 30
+real sessions, excluding embedded foreign blobs: **65% decoded, 84% decoded or identified** (stock project:
+44% / 75%). Quote the first number. The gnoS object registry, for example, is 96% identified and 1% decoded.
+
+### 42.7 Region fades
+Fades live in the placement, not in the `gRuA`; the `EDAF` form of §35.1 occurs in none of the recent files.
+
+| off | sz | field |
+|---|---|---|
+| 0x42 bit `0x80` | | the previous region crossfades into this one (7,695 of 7,730 such arrange regions) |
+| 0x42 bit `0x20` | | unknown; no visible effect in Logic |
+| 0x43 | 1 | fade-out type: 0 = Out; crossfades into the next region: 4 = X, 5 = EqP, 6 = X S. Logic shows 1, 2, 3 and 7 as Out too |
+| 0x44 | 3 | crossfades between overlapping regions: `length // 2 - 1` in most; otherwise 0 |
+| 0x48 | 3+1 | fade-out length in **ms**, then signed curve, -99..99 |
+| 0x4c | 3+1 | fade-in length in ms, then signed curve |
+
+**Read back in Logic (2026-12-23).** `validate_in_logic/4 FADE PROBE.logicx` holds known values; Logic's Region
+inspector showed Fade In 500, Fade Out 1000, curves 50 / -50, and type EqP exactly as written. It also showed
+Fade Out 3000 on a 2-second region: **a fade may be longer than its region**, so do not treat that as a bad
+read. Independently, in 846 of 1,295 distinct crossfades the overlap in ms equals `0x48` within 2 ms.
+
+The same probe showed that **`0x0c` bit `0x10` is not mute** on an arrange region, as this document and
+`session_model` used to claim. In a take folder it still means "inactive lane".
+
+Quick Swipe sections get 10 ms at the comp's outer edges and 20 ms EqP crossfades between sections.
+
+### 42.8 Region settings
+Also in the placement. Each was written into `validate_in_logic/5 REGION PROBE.logicx` and read back from Logic's
+Region inspector (2026-12-23), on audio regions.
+
+| off | field | probe → Logic |
+|---|---|---|
+| 0x0c bit `0x01` | **mute** | muted |
+| 0x0c bit `0x200` | **loop** on; bit `0x1000` = the loop has an end of its own | loops |
+| 0x1c, u32 | loop length in ticks, **the region itself included**; `0x3FFFFFFF` = none. Only valid with bit `0x200`: lanes of take folders carry other values here | 15360 → 4 bars in total |
+| 0x34, s8 | **gain**, whole dB | `f4` → -12 |
+| 0x30, low 5 bits, signed | gain, tenths of a dB, same sign as the whole part | `1e` → -0.2 |
+| 0x35, s8 | **transpose**, semitones (silent without a flex mode) | `02` → +2 |
+| 0x32, s8 | **fine tune**, cents | `ec` → -20 |
+| 0x30 high bits with 0x38 | Flex & Follow | `80` with `01` → On; which of the two matters, and the other settings, not separated |
+
+**MIDI regions** (`9 MIDI PROBE`, same day) use the same bytes for mute, loop and transpose. `0x34` is the **velocity
+offset** (20 → +20), and `0x31` is **Dynamics**: 6 = 100%, 8 = 112%, 10 = 150%, 12 = 200%, 14, 16 and 18 = 400%; other
+codes occur (2) and are not identified. Our MIDI region writer used to add the bar number to `0x31`, so every
+exported region after bar 1 had its velocities stretched. On audio regions `0x31` is 6 or 0, with no known effect.
+
+Independent check over 581 projects: the tenths span exactly -9..9 and never disagree in sign with the whole
+part (0 of 10,197); gain spans exactly -30.0..30.0 dB and fine tune -50..50, Logic's own limits.
+
+No lane inside a take folder is muted or looped in any of these files (0 of 4,988), so `write_take_folder` refuses
+such clips. The folder's own placement can be muted.
+
+### 42.9 Event lists: how long an event is
+Replaces the stride table of §36. A `qSvE` payload is a run of 16-byte words. An event is one word **plus every
+following word whose byte 7 has its top bit set**. The list ends at the word whose position is `0x3FFFFFFF` (status
+`0xf1`, or 0 in 383 lists). Nothing else gives the length: notes take 32 to 128 bytes, controllers 16 to 112.
+Placements follow the same rule (word tags `0x89`, `0xbc`/`0x88`, `0x8a`, `0x89`/`0x88`).
+
+Checked on all 79,170 lists of 581 projects: every one ends at its end marker, and every one is in time order.
+
+| off | sz | field |
+|---|---|---|
+| 0x00 | 1 | status; for `0x80` and up the low 4 bits are the channel |
+| 0x01 | 1 | flags; `0x40` on 78% of notes, unknown |
+| 0x02 | 2 | sub-tick fraction of the position, /65536 |
+| 0x04 | 4 | position = 38400 + tick from the region start; negative ticks occur |
+| 0x0b / 0x0c | 1 | velocity / pitch, or the controller's data 2 / data 1 |
+| 0x1a | 2 | notes: sub-tick fraction of the length. With it 2,950 notes end exactly on another note's start, without it 38 |
+| 0x1c | 4 | notes: length in ticks |
+
+Until 2026-12-23 `midi_notes` stopped at the first event that was not a plain 32-byte note on the grid, and returned
+56,626 of the 730,101 notes in these projects. A region's length is at `qeSM` name end `+0x3c`; 18,816 of 30,421
+regions with a successor end exactly where it starts. About 15% of the stored notes lie outside their region:
+`session_model` leaves those out, `midi_notes` returns them.
+
+### 42.10 Plain folders
+*Pack Folder* (`fixtures/logic_saves/FOLDER`) adds a track with a channel of its own and puts one `0x20` placement on
+it. The child sequence is a complete track list: its rows keep the channels of the tracks the regions came
+from, and end with the same master row (rowType 3) as the arrange list. The regions' positions are taken as
+folder-relative, as in a take folder; the one control starts at bar 1, so that is not proven. `session_model`
+opens these folders. None of the real projects contains one.

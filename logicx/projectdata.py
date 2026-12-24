@@ -1117,14 +1117,15 @@ class ProjectData:
         byte (0 ⇒ exact integer velocity)."""
         e = bytearray(cls.NOTE_EVENT_SIZE)
         e[0x00] = 0x90                                       # note-on marker
-        struct.pack_into("<I", e, 0x04, cls.MIDI_NOTE_ORIGIN + tick)
+        at, dur = round(tick * 65536), round(length * 65536)  # both may carry a sub-tick fraction (§42.9)
+        struct.pack_into("<HI", e, 0x02, at & 0xFFFF, cls.MIDI_NOTE_ORIGIN + (at >> 16))
         e[0x0a] = fine & 0xff
         e[0x0b] = velocity & 0xff
         e[0x0c] = pitch & 0xff
         e[0x0f] = 0x01 | (0x80 if last else 0x00)
         e[0x10] = 0x40
         e[0x17] = 0x89
-        struct.pack_into("<I", e, 0x1c, int(length))
+        struct.pack_into("<HI", e, 0x1a, dur & 0xFFFF, dur >> 16)
         return bytes(e)
 
     @classmethod
@@ -1140,18 +1141,34 @@ class ProjectData:
 
     @staticmethod
     def decode_note_events(qsve_raw: bytes):
-        """Inverse of _enc_note_event: [(tick, pitch, velocity, length, flag,
-        fine)] from a region qSvE carrying 0x90 note events (tick = pos -
-        MIDI_NOTE_ORIGIN, region-relative). Empty/non-note qSvE ⇒ []."""
-        psize = _u32(qsve_raw, REC_SIZE_OFF)
-        body = qsve_raw[REC_HEADER_SIZE:REC_HEADER_SIZE + psize]
-        out, i = [], 0
-        while i + 0x20 <= len(body) and body[i:i + 4] == b"\x90\x00\x00\x00":
-            out.append((_u32(body, i + 0x04) - ProjectData.MIDI_NOTE_ORIGIN,
-                        body[i + 0x0c], body[i + 0x0b], _u32(body, i + 0x1c),
-                        body[i + 0x0f], body[i + 0x0a]))
-            i += 0x20
-        return out
+        """Every note of a region qSvE: [(tick, pitch, velocity, length, flag, fine)], tick
+        region-relative. Notes can sit among controllers and be off the tick grid, so tick and
+        length are floats when they carry a sub-tick fraction. Empty/non-note qSvE ⇒ []."""
+        return [(_ticks(_u32(e, 0x04) - ProjectData.MIDI_NOTE_ORIGIN, struct.unpack_from("<H", e, 0x02)[0]),
+                 e[0x0c], e[0x0b], _ticks(_u32(e, 0x1c), struct.unpack_from("<H", e, 0x1a)[0]), e[0x0f], e[0x0a])
+                for e in iter_events(qsve_raw) if e[0] & 0xF0 == 0x90 and len(e) >= 0x20]
+
+
+EVENTS_END = 0x3FFFFFFF           # position of the word that ends every event list
+
+
+def iter_events(raw):
+    """Every event of a `qSvE` record as bytes, in time order (§42.9). An event is one 16-byte word plus
+    each following word whose byte 7 has the top bit set; there is no other length field. Do not
+    walk by event type: notes run from 32 to 128 bytes, controllers from 16 to 112."""
+    body = raw[REC_HEADER_SIZE:REC_HEADER_SIZE + (_u32(raw, REC_SIZE_OFF) or 0)]
+    i = 0
+    while i + 16 <= len(body) and _u32(body, i + 4) != EVENTS_END:
+        j = i + 16
+        while j + 16 <= len(body) and body[j + 7] & 0x80:
+            j += 16
+        yield body[i:j]
+        i = j
+
+
+def _ticks(whole, frac):
+    """A tick count with its u16 fraction: an int when it is whole, else an exact float."""
+    return whole + frac / 65536 if frac else whole
 
 
 class TimeMap:
@@ -2236,11 +2253,9 @@ def with_midi_region(template_bundle: Path, out_bundle: Path, notes, *,
         if plc is None:
             raise ValueError("placement event (0x20) not found")
         raw = bytearray(plc.raw)
-        old_pos = _u32(raw, 0x28)
-        new_pos = ProjectData.AUDIO_REGION_ORIGIN + rt
-        struct.pack_into("<I", raw, 0x28, new_pos)             # placement pos +0x04
-        dbars = (new_pos - old_pos) // 3840                    # +0x0c shifts ×0x100/bar
-        struct.pack_into("<I", raw, 0x30, _u32(raw, 0x30) + dbars * 0x100)
+        struct.pack_into("<I", raw, 0x28, ProjectData.AUDIO_REGION_ORIGIN + rt)   # placement pos +0x04
+        # The flags at +0x0c do not depend on the position. Adding 0x100 per bar there, as this once did,
+        # sets the Loop bit (0x200) for a region at bar 3.
         plc.raw = bytes(raw)
 
     (alt / "ProjectData").write_bytes(pd.serialize())
@@ -4003,7 +4018,8 @@ def synthesize_midi_regions(pd, specs, *, prototype, region_index_base=MIDI_REGI
         struct.pack_into("<I", ev, 0x10, chan >> 16)           # channel slot
         ev[ProjectData.PLACEMENT_TRACK_OFF] = apos             # arrange-row stream position
         struct.pack_into("<I", ev, 0x20, ridx >> 16)           # region cluster link
-        struct.pack_into("<I", ev, 0x30, _u32(proto_ev, 0x30) + (tick // 3840) * 0x100)  # bar advance
+        # +0x31 stays the prototype's 6 = Dynamics 100% (§42.8). It is NOT a bar counter: adding the
+        # bar number there made Logic play later regions at 112%, 150%, 200%, 400% dynamics.
         events.append(bytes(ev))
         out.append(ridx)
     ins = next((i for i, r in enumerate(pd.records) if r.tag == b"OgnS"), len(pd.records))

@@ -17,8 +17,9 @@ across that corpus by `test_corpus_decode.py`.
     lx.audio_files(pd)      # [{name, container, sample_rate, bits, ...}]      (§8.7 lFuA)
     lx.plugins(pd)          # [{strip, slot, name, au_type, native, preset}]   (§16.2 UCuA)
     lx.environment_cables(pd) # the Environment routing graph (cable edges)   (§19.2 ivnE)
-    lx.region_takes(pd)     # take/comp groups of audio regions               (§17.2 gRuA)
     lx.tag_census(pd)       # {tag: count}
+
+Take folders, comps and track alternatives are in `logicx.takes` (§41–§42).
 
 Fields added in the §39 byte-coverage push are marked with their sub-section (§8.7/§15.4/
 §17.2/§18.2/§19.2) — e.g. `mixer_strips` now carries channel_format/channel_count/output_ref,
@@ -440,50 +441,16 @@ def environment_cables(pd) -> list:
     return out
 
 
-# --- §17.2 gRuA : take / comp groups -----------------------------------------
-def _grua_name_end(raw: bytes) -> int:
-    """Offset just past the gRuA name field (§17): 0x24+0x4c + u16 name-len@0x24+0x4a,
-    rounded up to even. This is the base of the region 'tail' parameter block."""
-    nl = _u16(raw, 0x24 + 0x4a) or 0
-    e = 0x24 + 0x4c + nl
-    return e + (e & 1)
-
-
-def region_takes(pd) -> list:
-    """Take/comp grouping of audio regions from `gRuA` (§39 §17.2). Regions that belong to
-    the same take folder share a `take_group` id (tail+0x34); `take_sub` (tail+0x38) is
-    the position within the group and is nonzero exactly when `take_group` is. Returns the
-    regions that carry a take group: [{idx, take_group, take_sub, region_mode, take_index}]."""
-    out = []
-    for r in pd.records:
-        if r.tag != b"gRuA":
-            continue
-        e = _grua_name_end(r.raw)
-        if e + 0x39 > len(r.raw):
-            continue
-        tg = _u32(r.raw, e + 0x34)
-        if not tg:
-            continue                                    # not part of a take/comp group
-        out.append({"idx": _u32(r.raw, 0x08), "take_group": tg,
-                    "take_sub": _u32(r.raw, e + 0x38),
-                    "region_mode": r.raw[e + 0x21],
-                    "take_index": _u16(r.raw, e + 0x30)})
-    return out
-
-
 # --- §20 / §8.5 qSvE : MIDI note content -------------------------------------
 def midi_notes(pd) -> list:
-    """MIDI note content of every note-bearing region (§8.5 / §20). Finds each role-0x17
-    `qSvE` (classId@0x06 = 0x17) whose payload is a `90 00 00 00` note-event array and
-    decodes it. Returns [{idx, notes}], notes = [(tick, pitch, velocity, length)],
-    tick region-relative at 960 PPQ. Pairs with ProjectData.build_note_qsve_payload."""
+    """MIDI note content of every note-bearing region (§8.5 / §42.9): each role-0x17 `qSvE`
+    (classId@0x06 = 0x17) holding at least one note. Returns [{idx, notes}], notes = [(tick, pitch,
+    velocity, length)], tick region-relative at 960 PPQ. ALL stored notes are returned, those cropped
+    away outside the region included; `session_model` drops them."""
     from .projectdata import ProjectData
     out = []
     for r in pd.records:
         if r.tag != b"qSvE" or _u16(r.raw, 0x06) != 0x17:
-            continue
-        ps = _u32(r.raw, 0x1c) or 0
-        if r.raw[0x24:0x28] != b"\x90\x00\x00\x00":     # payload must start with a note event
             continue
         notes = [(t, p, v, ln) for (t, p, v, ln, _flag, _fine) in ProjectData.decode_note_events(r.raw)]
         if notes:
@@ -492,56 +459,28 @@ def midi_notes(pd) -> list:
 
 
 # --- §36 qSvE : general typed-event decode (notes + CC/automation/lanes) -----
-_QSVE_TAIL = bytes.fromhex("f1000000ffffff3f0000000000000000")
 _EVENT_TYPE = {0x90: "note", 0x80: "note_off", 0xA0: "poly_at", 0xB0: "cc",
                0xD0: "chan_pressure", 0xE0: "pitch_bend", 0x20: "midi_region", 0x24: "audio_region"}
 
 
-def _event_size(body, i):
-    """Event size per the §36 stride table, or None if unknown (sysex 0xF0 / unrecognized)."""
-    st = body[i]
-    if (st & 0xF0) == 0x90:                                # note (any channel)
-        n, j = 32, i + 32                                 # word0 + word1 (0x89 core)
-        while j + 16 <= len(body) and body[j + 0x07] in (0xa3, 0xa4, 0xa7):
-            n, j = n + 16, j + 16                          # extended-note extension words
-        return n
-    if st in (0x20, 0x24):
-        return 80
-    if (st & 0xF0) in (0x80, 0xA0, 0xB0, 0xD0, 0xE0) or 0x50 <= st <= 0x57:
-        return 16
-    return None                                           # sysex 0xF0 etc.: variable, unhandled
-
-
 def region_events(pd) -> list:
-    """Decode the typed events of every role-0x17 `qSvE` via the §36 stride table. Returns
-    [{idx, complete, events}] where events = [{type, status, channel, pos, data1, data2}]
-    (pos region-relative @960 PPQ). `complete` is False if the walk hit an extended note or
-    unknown stride (the events up to that point are still returned). Empty regions are omitted."""
+    """Every event of every role-0x17 `qSvE` (§42.9): [{idx, complete, events}] where events =
+    [{type, status, channel, pos, data1, data2, size}], pos region-relative @960 PPQ (a float when it
+    carries a sub-tick fraction). `complete` is False if the list has no end marker. Empty lists are omitted."""
+    from .projectdata import EVENTS_END, _ticks, iter_events
     out = []
     for r in pd.records:
         if r.tag != b"qSvE" or _u16(r.raw, 0x06) != 0x17:
             continue
-        ps = _u32(r.raw, 0x1c) or 0
-        body = r.raw[0x24:0x24 + ps]
-        if len(body) <= 16 or body[:16] == _QSVE_TAIL:
-            continue
-        evs, i, complete = [], 0, True
-        while i < len(body):
-            if body[i:i + 16] == _QSVE_TAIL:
-                break
-            sz = _event_size(body, i)
-            if sz is None or i + sz > len(body):
-                complete = False
-                break
-            st = body[i]
-            lane = 0x50 <= st <= 0x57
-            evs.append({"type": "lane" if lane else _EVENT_TYPE.get(st & 0xF0, "?"),
-                        "status": st, "channel": st & 0x0F if not lane else None,
-                        "pos": _u32(body, i + 0x04) - 38400,
-                        "data1": body[i + 0x0c], "data2": body[i + 0x0b]})
-            i += sz
+        evs, used = [], 0
+        for e in iter_events(r.raw):
+            st, used = e[0], used + len(e)
+            evs.append({"type": "lane" if 0x50 <= st <= 0x57 else _EVENT_TYPE.get(st if st < 0x80 else st & 0xF0, "?"),
+                        "status": st, "channel": st & 0x0F if st >= 0x80 else None,
+                        "pos": _ticks(_u32(e, 0x04) - 38400, _u16(e, 0x02)),
+                        "data1": e[0x0c], "data2": e[0x0b], "size": len(e)})
         if evs:
-            out.append({"idx": _u32(r.raw, 0x08), "complete": complete, "events": evs})
+            out.append({"idx": _u32(r.raw, 0x08), "complete": _u32(r.raw, 0x24 + used + 4) == EVENTS_END, "events": evs})
     return out
 
 
@@ -601,11 +540,6 @@ def dump(pd) -> None:
     wired = [c for c in cab if c["cables"]]
     print(f"\nenvironment cables ({len(wired)} wired of {len(cab)} objects): " +
           ", ".join(f"{c['slot']}→{c['cables']}" for c in wired[:8]))
-    takes = region_takes(pd)
-    if takes:
-        from collections import Counter as _C
-        grp = _C(t["take_group"] for t in takes)
-        print(f"\nregion takes ({len(takes)} regions in {len(grp)} groups)")
     notes = midi_notes(pd)
     print(f"\nmidi note regions ({len(notes)}): " +
           ", ".join(f"idx{r['idx']:#x}:{len(r['notes'])}notes" for r in notes[:10]))

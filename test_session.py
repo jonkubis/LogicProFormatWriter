@@ -99,13 +99,14 @@ def _place(tick, track, file_idx, k):
     struct.pack_into("<I", ev, 0x00, 0x24)
     struct.pack_into("<I", ev, 0x04, 34560 + tick)
     struct.pack_into("<H", ev, 0x14, track)            # track = u16
-    ev[0x17], ev[0x37] = 0x89, 0x8A                    # constant placement word tags
+    ev[0x17], ev[0x37], ev[0x47] = 0x89, 0x8A, 0x89    # constant placement word tags
     struct.pack_into("<I", ev, 0x20, 0xFFFFFFFF)       # no child sequence (audio region)
     struct.pack_into("<I", ev, 0x28, k)
     struct.pack_into("<I", ev, 0x2c, file_idx * 4)
     body = bytes(ev)
     raw = bytearray(0x24) + body
     raw[0:4] = b"qSvE"
+    struct.pack_into("<HI", raw, 0x06, 0x17, 1 << 18)  # class 0x17, sequence 1 = the arrange track list
     struct.pack_into("<I", raw, 0x1c, len(body))
     return _R(b"qSvE", bytes(raw))
 

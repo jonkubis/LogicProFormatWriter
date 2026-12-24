@@ -14,3 +14,6 @@ dist/
 
 # Logic writes a 154 KB thumbnail into every bundle; nothing here reads it.
 **/WindowImage.jpg
+
+# Projects tools/build_validation.py builds for checking by hand in Logic; saving them stores local paths.
+validate_in_logic/

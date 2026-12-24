@@ -1,8 +1,13 @@
 #!/usr/bin/env python3.12
-"""Byte-coverage analyzer — measures how much of a Logic ProjectData we can DECODE
-(name the meaning of), not just round-trip. For each record it marks the byte ranges
-that a documented field covers (PROJECTDATA_FORMAT.md), then reports per-tag and overall
-what fraction is CLASSIFIED vs still opaque, and ranks the biggest unclassified blocks.
+"""Byte-coverage analyzer: how much of a Logic ProjectData we understand, not just round-trip.
+
+Each byte falls in one of four classes, reported separately because they are not equivalent:
+  DECODED     a documented field whose meaning we can state (PROJECTDATA_FORMAT.md)
+  IDENTIFIED  we know what the block IS (template, registry, opaque id, low-confidence field)
+              but not what the individual bytes mean
+  EXTERNAL    an embedded blob in another format (AudioUnit state, NSKeyedArchiver, zlib JSON)
+  UNKNOWN     everything else
+Quote DECODED when asked how much is understood. DECODED + IDENTIFIED is not that number.
 
 Usage: python3.12 tools/coverage.py <session.logicx | ProjectData> [more...]
 """
@@ -119,6 +124,10 @@ def _ranges(rec):
     elif tag in (b"SdnU", b"MdnU"):        # §32 undo (framing known)
         r.append((p, min(n, p + 0x20)))
     # clamp + merge
+    return _merge(r, n), n
+
+
+def _merge(r, n):
     iv = sorted((max(0, a), min(n, b)) for a, b in r if b > a)
     merged = []
     for a, b in iv:
@@ -126,7 +135,35 @@ def _ranges(rec):
             merged[-1] = (merged[-1][0], max(merged[-1][1], b))
         else:
             merged.append((a, b))
-    return merged, n
+    return merged
+
+
+def _identified_only(rec):
+    """Ranges `_ranges` marks as classified although the bytes are only IDENTIFIED: whole-record
+    templates, regenerable registries, and fields the spec itself rates opaque / low confidence."""
+    raw, tag, n, p = rec.raw, rec.tag, len(rec.raw), H
+    if tag in (b"tScS", b"tSxT", b"lytS"):                    # static score templates
+        return [(p, n)]
+    if tag == b"gnoS":                                        # object registry past the settings blob
+        return [(p + 0x400, n)]
+    if tag == b"qeSM":                                        # sequence meta: only the name is decoded
+        nl = u16(raw, p + 0x10)
+        return [(p, p + 0x10), (p + 0x12 + nl, n)]
+    if tag == b"OCuA":                                        # config enums, opaque strip id, typeConfigWord
+        return [(p + 0x14, p + 0x2a), (p + 0x4c, p + 0x52), (p + 0x5a, p + 0x5b), (p + 0x68, p + 0x6c),
+                (p + 0x70, p + 0x72)]
+    if tag == b"gRuA":                                        # flag words bar the known bits, tail params
+        ne = p + 0x4c + u16(raw, p + 0x4a)
+        ne += ne & 1
+        return [(p + 0x02, p + 0x04), (ne + 0x16, ne + 0x21), (ne + 0x30, ne + 0x36), (ne + 0x4c, ne + 0x55)]
+    if tag == b"karT":                                        # unresolved per-track flags
+        return [(0x25, 0x27), (0x32, 0x33), (0x4c, 0x50)]
+    if tag == b"lFuA":                                        # attribute flags, overview caches
+        d = max(raw.find(t) for t in (b"EVAW", b"ffac", b"FFIA", b" A4M"))
+        return [(d - 0x3e, d - 0x32), (d + 0x38, d + 0x3c), (d + 0x3c, d + 0x7a)] if d >= 0 else []
+    if tag == b"ivnE":
+        return [(p + 0x2c, p + 0x2d), (p + 0x3a, p + 0x40), (p + 0x50, p + 0x54), (p + 0x94, p + 0x96), (p + 0x9a, p + 0x9c)]
+    return []
 
 
 # Tags whose UNDECODED remainder is not "unknown Logic layout" but an embedded blob in an
@@ -138,40 +175,52 @@ _OPAQUE_BODY = {"UCuA", "MneG", "OgnS", "rteM"}
 
 
 def analyze(pd):
-    per = defaultdict(lambda: [0, 0, 0])    # tag -> [classified, total, opaque]
+    """tag -> [decoded, identified, external, total] bytes."""
+    per = defaultdict(lambda: [0, 0, 0, 0])
     for rec in pd.records:
         iv, n = _ranges(rec)
-        c = sum(b - a for a, b in iv)
+        known = bytearray(n)
+        for a, b in iv:
+            known[a:b] = b"\x01" * (b - a)
+        for a, b in _merge(_identified_only(rec), n):
+            for i in range(max(a, H), b):                      # the header is always decoded
+                if known[i]:
+                    known[i] = 2
         tag = rec.tag.decode("latin-1")
         t = per[tag]
-        t[0] += c; t[1] += n
-        if tag in _OPAQUE_BODY:
-            t[2] += n - c                   # its undecoded bytes are external-format, not unknown
+        dec, idn = known.count(1), known.count(2)
+        t[0] += dec
+        t[1] += idn
+        t[2] += n - dec - idn if tag in _OPAQUE_BODY else 0
+        t[3] += n
     return per
 
 
+def summarize(aggs):
+    """Sum analyze() dicts and return (per-tag, decoded%, decoded+identified%) of NON-external bytes."""
+    agg = defaultdict(lambda: [0, 0, 0, 0])
+    for per in aggs:
+        for k, v in per.items():
+            for i in range(4):
+                agg[k][i] += v[i]
+    d, i, e, t = (sum(v[j] for v in agg.values()) for j in range(4))
+    native = (t - e) or 1
+    return agg, 100 * d / native, 100 * (d + i) / native
+
+
 def main(argv):
-    agg = defaultdict(lambda: [0, 0, 0])
+    aggs = []
     for path in argv:
-        p = path
-        if os.path.isdir(p):
-            c = os.path.join(p, "Alternatives", "000", "ProjectData")
-            p = c if os.path.exists(c) else os.path.join(p, "ProjectData")
-        pd = ProjectData.parse(open(p, "rb").read())
-        for k, (c, t, o) in analyze(pd).items():
-            agg[k][0] += c; agg[k][1] += t; agg[k][2] += o
-    tot_c = sum(v[0] for v in agg.values())
-    tot_t = sum(v[1] for v in agg.values())
-    tot_o = sum(v[2] for v in agg.values())        # external-format (bplist/AU) opaque bytes
-    native = tot_t - tot_o                          # bytes that are Logic-native layout
-    print(f"OVERALL semantic byte-coverage: {tot_c}/{tot_t} = {100*tot_c/tot_t:.1f}%  ({len(argv)} file(s))")
-    print(f"NATIVE-format coverage (excl. {tot_o} B of embedded AU/bplist state): "
-          f"{tot_c}/{native} = {100*tot_c/native if native else 0:.1f}%\n")
-    print(f"{'tag':6} {'total B':>12} {'decoded':>10} {'%':>6}  {'UNCLASSIFIED B':>14}  note")
-    for k in sorted(agg, key=lambda k: agg[k][1] - agg[k][0], reverse=True):
-        c, t, o = agg[k]
-        note = "external AU/bplist blob" if k in _OPAQUE_BODY else ""
-        print(f"{k:6} {t:>12} {c:>10} {100*c/t if t else 0:>5.0f}%  {t-c:>14}  {note}")
+        if os.path.isdir(path):
+            c = os.path.join(path, "Alternatives", "000", "ProjectData")
+            path = c if os.path.exists(c) else os.path.join(path, "ProjectData")
+        aggs.append(analyze(ProjectData.parse(open(path, "rb").read())))
+    agg, dec, idn = summarize(aggs)
+    print(f"{len(argv)} file(s), non-external bytes:  DECODED {dec:.1f}%   (+ identified-only = {idn:.1f}%)\n")
+    print(f"{'tag':6} {'total B':>12} {'decoded':>9} {'ident.':>8} {'extern.':>9} {'UNKNOWN B':>11}")
+    for k in sorted(agg, key=lambda k: agg[k][3] - sum(agg[k][:3]), reverse=True):
+        d, i, e, t = agg[k]
+        print(f"{k:6} {t:>12} {100*d/t:>8.0f}% {100*i/t:>7.0f}% {100*e/t:>8.0f}% {t-d-i-e:>11}")
 
 
 if __name__ == "__main__":
