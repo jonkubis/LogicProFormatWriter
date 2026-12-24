@@ -32,6 +32,8 @@ import math
 import os
 import struct
 import uuid
+from functools import cached_property
+from types import SimpleNamespace
 
 from .inspect import audio_files
 from .projectdata import Record, _baked_infra, _instrument_arrange_positions, _u32, synthesize_midi_regions
@@ -71,6 +73,14 @@ def _name_end(raw):
     return 0x24 + 0x4c + n + (n & 1)
 
 
+def _patch_meta(rec, offset, data):
+    """Overwrite bytes of a sequence's qeSM, `offset` counted from the end of its name."""
+    n = _u16(rec.raw, 0x34)
+    o, raw = 0x36 + n + (n & 1) + offset, bytearray(rec.raw)
+    raw[o:o + len(data)] = data
+    rec.raw = bytes(raw)
+
+
 class PlaylistWriter:
     """Edits `pd` in place. `new_uuid` is injectable so output can be made reproducible."""
 
@@ -95,33 +105,41 @@ class PlaylistWriter:
         return tick
 
     # --- audio regions ----------------------------------------------------------
+    @cached_property
     def _bin(self):
-        """(file name -> file index, gRuA map, lFuA map, regions already placed somewhere)."""
+        """The audio bin, read once and kept current by `region`: `gruas` {(file, k): record}, `lfuas` {file:
+        record}, `by_name` {file name: file}, `cuts` {(file, trim, length): [k]}, `last` {file: highest k} and
+        `used`, the regions that are placed or handed out."""
         grua, lfua = _region_records(self.pd)
-        by_name = {_lfua_filename(self.pd.records[i].raw): f for f, i in lfua.items()}
-        used = {(p.file_index, p.region_k) for s in SequenceGraph(self.pd).seqs.values()
-                for p in s.placements if p.status == 0x24}
-        return by_name, grua, lfua, used
+        b = SimpleNamespace(gruas={key: self.pd.records[i] for key, i in grua.items()},
+                            lfuas={f: self.pd.records[i] for f, i in lfua.items()}, cuts={}, last={}, count={})
+        b.by_name = {_lfua_filename(r.raw): f for f, r in b.lfuas.items()}
+        for f, k in sorted(b.gruas):
+            raw = b.gruas[(f, k)].raw
+            b.cuts.setdefault((f, _u32(raw, 0x2a), _u32(raw, 0x3a)), []).append(k)
+            b.last[f], b.count[f] = k, b.count.get(f, 0) + 1
+        b.used = {(p.file_index, p.region_k) for s in SequenceGraph(self.pd).seqs.values()
+                  for p in s.placements if p.status == 0x24}
+        return b
 
     def region(self, clip, *, fresh=False):
         """(file_index, k) of a region for `clip`: an unplaced bin region with the same cut and
         name when there is one, else a new gRuA cloned from the file's first region."""
-        by_name, grua, lfua, used = self._bin()
-        f = clip.get("file_index") if clip.get("file") is None else by_name.get(clip["file"])
-        if f is None or (f, 0) not in grua:
+        b = self._bin
+        f = clip.get("file_index") if clip.get("file") is None else b.by_name.get(clip["file"])
+        if f is None or (f, 0) not in b.gruas:
             raise ValueError(f"{clip.get('file')!r} is not in the project's audio bin")
-        base = self.pd.records[grua[(f, 0)]].raw
+        base = b.gruas[(f, 0)].raw
         trim = clip.get("trim_in_samples", 0)
         length = clip.get("length_samples") or _u32(base, 0x24 + 0x16)
         name = clip.get("name")
-        ks = sorted(k for ff, k in grua if ff == f)
-        if not fresh:
-            for k in ks:
-                raw = self.pd.records[grua[(f, k)]].raw
-                own = raw[0x24 + 0x4c:0x24 + 0x4c + _u16(raw, 0x24 + 0x4a)].decode("latin-1")
-                if (f, k) not in used and (_u32(raw, 0x2a), _u32(raw, 0x3a), own) == (trim, length, name or own):
-                    return f, k
-        k = ks[-1] + 1
+        for k in () if fresh else b.cuts.get((f, trim, length), ()):
+            raw = b.gruas[(f, k)].raw
+            own = raw[0x24 + 0x4c:0x24 + 0x4c + _u16(raw, 0x24 + 0x4a)].decode("latin-1")
+            if (f, k) not in b.used and own == (name or own):
+                b.used.add((f, k))
+                return f, k
+        k = b.last[f] + 1
         raw = bytearray(base)
         struct.pack_into("<I", raw, 0x0c, k << 16)
         struct.pack_into("<H", raw, 0x28, 0)                       # not in a take folder (yet)
@@ -133,57 +151,65 @@ class PlaylistWriter:
         raw[ne + 0x56:ne + 0x66] = u.bytes
         raw[ne + 0x30:ne + 0x46] = b"\0" * 0x16                    # section bounds
         raw[ne + 0x6a:ne + 0x70] = b"\0" * 6                       # source / own take ids
-        self.pd.records.insert(grua[(f, ks[-1])] + 1, Record(b"gRuA", bytes(raw)))
+        previous = b.gruas[(f, k - 1)]
+        at = next(i for i, r in enumerate(self.pd.records) if r is previous)
+        b.gruas[(f, k)] = Record(b"gRuA", bytes(raw))
+        self.pd.records.insert(at + 1, b.gruas[(f, k)])
+        b.cuts.setdefault((f, trim, length), []).append(k)
+        b.last[f], b.count[f] = k, b.count[f] + 1
+        b.used.add((f, k))
         self.set_name(f, k, name if name is not None else (clip.get("file") or "region").rsplit(".", 1)[0])
-        rec = self.pd.records[_region_records(self.pd)[1][f]]
+        rec = b.lfuas[f]
         lf = bytearray(rec.raw)                                    # lFuA counts the regions using the file
         d = max(lf.find(t) for t in (b"EVAW", b"ffac", b"FFIA", b" A4M"))
         if d >= 0:
-            struct.pack_into("<I", lf, d + 0x34, len(ks) + 1)
+            struct.pack_into("<I", lf, d + 0x34, b.count[f])
             rec.raw = bytes(lf)
         return f, k
 
-    def midi_region(self, clip, track, parent, lane):
-        """A new MIDI region sequence holding the clip's notes, set up as a child of sequence `parent` on
-        its row `lane`. Returns its index. It is not placed anywhere yet."""
+    def midi_regions(self, clips, track, parent, lane):
+        """New MIDI region sequences holding the clips' notes, set up as children of sequence `parent` on its
+        row `lane`. Returns their indices, in order. They are not placed anywhere yet."""
         ordinal = next((n for n, (row, _ch) in _instrument_arrange_positions(self.pd).items() if row == track), None)
         if ordinal is None:
             raise ValueError(f"track {track} is not an instrument track; it cannot hold MIDI clips")
-        base = 1 + max(SequenceGraph(self.pd).seqs)
-        notes = [tuple(n[:4]) for n in clip["notes"]]
-        at = math.floor(clip["position_tick"])
-        idx = synthesize_midi_regions(self.pd, [(ordinal, notes, at, clip.get("name") or "MIDI")],
-                                      prototype=_baked_infra()["midi_region_proto"], region_index_base=base << 18)[0] >> 18
-        self.set_placements(ARRANGE, [e for e in self.placements(ARRANGE) if not (e[0] == 0x20 and _u32(e, 0x20) == idx * 4)])
-        self.adopt(idx, parent, lane, _u32(self.arrange_row(track).raw, 0x2c))
-        self._meta(idx, META_LENGTH, struct.pack("<I", round(clip["length_ticks"])))
-        return idx
+        base = 1 + max(_seq(r) for r in self.pd.records if len(r.raw) >= 0x24 and _cls(r) == SEQUENCE_CLASS
+                       and r.tag in (b"qSvE", b"qeSM", b"karT"))
+        specs = [(ordinal, [tuple(n[:4]) for n in c["notes"]], math.floor(c["position_tick"]), c.get("name") or "MIDI")
+                 for c in clips]
+        out = [i >> 18 for i in synthesize_midi_regions(self.pd, specs, prototype=_baked_infra()["midi_region_proto"],
+                                                        region_index_base=base << 18)]
+        new = {i * 4 for i in out}
+        self.set_placements(ARRANGE, [e for e in self.placements(ARRANGE) if not (e[0] == 0x20 and _u32(e, 0x20) in new)])
+        channel = _u32(self.arrange_row(track).raw, 0x2c)
+        metas = {_seq(r): r for r in self.pd.records if r.tag == b"qeSM" and _cls(r) == SEQUENCE_CLASS}
+        for i, c in zip(out, clips):                           # the row and sequence that hold it, and its length
+            _patch_meta(metas[i], 0xCC, struct.pack("<I", channel))
+            _patch_meta(metas[i], 0xD4, struct.pack("<h", -lane))
+            _patch_meta(metas[i], 0xD8, struct.pack("<I", parent * 4))
+            _patch_meta(metas[i], META_LENGTH, struct.pack("<I", round(c["length_ticks"])))
+        return out
 
     def _meta(self, index, offset, data):
-        """Overwrite bytes of a sequence's qeSM, `offset` counted from the end of its name."""
-        rec = self._records(index, b"qeSM")[-1]
-        n = _u16(rec.raw, 0x34)
-        o, raw = 0x36 + n + (n & 1) + offset, bytearray(rec.raw)
-        raw[o:o + len(data)] = data
-        rec.raw = bytes(raw)
+        _patch_meta(self._records(index, b"qeSM")[-1], offset, data)
 
-    def adopt(self, index, parent, lane, channel):
-        """Point a region sequence at the sequence and row that hold it (qeSM name end + 0xcc / 0xd4 / 0xd8)."""
-        self._meta(index, 0xCC, struct.pack("<I", channel))
-        self._meta(index, 0xD4, struct.pack("<h", -lane))
-        self._meta(index, 0xD8, struct.pack("<I", parent * 4))
-
-    def put(self, clip, track, parent, lane, tick, channel, inactive=False):
-        """(placement, region) for one plain clip; region is (file, k), or None for MIDI."""
-        flags = INACTIVE if inactive else 0
-        if "notes" in clip:
-            child = self.midi_region(clip, track, parent, lane)
-            return self.placement(lane, tick, channel, child=child, flags=flags | 0x400), None
-        region = self.region(clip)
-        return self.placement(lane, tick, channel, region=region, flags=flags), region
+    def put(self, clips, track, parent, lane, start, channel, inactive=False):
+        """(placement, region) for each plain clip, `start` being the tick of `parent`; region is (file, k),
+        or None for MIDI."""
+        flags, out = INACTIVE if inactive else 0, []
+        midi = [c for c in clips if "notes" in c]
+        children = iter(self.midi_regions(midi, track, parent, lane) if midi else ())
+        for c in clips:
+            tick = c["position_tick"] - start
+            if "notes" in c:
+                out.append((self.placement(lane, tick, channel, child=next(children), flags=flags | 0x400), None))
+            else:
+                region = self.region(c)
+                out.append((self.placement(lane, tick, channel, region=region, flags=flags), region))
+        return out
 
     def _grua(self, f, k):
-        return self.pd.records[_region_records(self.pd)[0][(f, k)]]
+        return self._bin.gruas[(f, k)]
 
     def set_name(self, f, k, name):
         rec = self._grua(f, k)
@@ -238,7 +264,7 @@ class PlaylistWriter:
                 continue
             f, k = region
             if any(key in c for key in _FADE_KEYS):
-                per_ms = _lfua_sample_rate(self.pd.records[_region_records(self.pd)[1][f]].raw) / 1000
+                per_ms = _lfua_sample_rate(self._bin.lfuas[f].raw) / 1000
                 fd = Fades(round(c.get("fade_in", 0) / per_ms), c.get("in_curve", 0),
                            round(c.get("fade_out", 0) / per_ms), c.get("out_curve", 0),
                            fade_type_number(c.get("fade_out_type", "out")))
@@ -378,11 +404,9 @@ def write_take_folder(pd, track, playlists, *, name=None, new_uuid=None) -> int:
     for n, (i, p) in enumerate(takes):
         r = lane(ROW_TRACK, i == main, n == 0)
         clips, regions, at = sorted(p["clips"], key=lambda c: c["position_tick"]), [], len(events)
-        for c in clips:
-            ev, region = w.put(c, track, child, r, c["position_tick"] - start, channel, inactive=i != main)
+        for c, (ev, region) in zip(clips, w.put(clips, track, child, r, start, channel, inactive=i != main)):
             regions.append(region)
             events.append(ev)
-            w.set_placements(child, events)
             if region is None:
                 ends.append(c["position_tick"] + c["length_ticks"])
                 continue
@@ -407,7 +431,6 @@ def write_take_folder(pd, track, playlists, *, name=None, new_uuid=None) -> int:
             events.append(w.placement(r, c["position_tick"] - start, channel, region=(f, k),
                                       flags=0 if i == main else INACTIVE))
             regions.append((f, k))
-            w.set_placements(child, events)
         events[at:] = _finish(events[at:], clips, w.fades(clips, regions, i == main, comp=True))
     w.set_placements(child, events)
     w._meta(child, META_LENGTH, struct.pack("<I", math.ceil(max(ends) - start - 1e-6)))     # else Logic shows the donor's length
@@ -488,11 +511,9 @@ def write_track_alternatives(pd, track, playlists, *, new_uuid=None) -> None:
             seq, number = index, w.add_row(index, bytes(raw[0x24:]))
         clips = sorted(p["clips"], key=lambda c: c["position_tick"])
         regions, events, before = [], [], w.placements(seq)
-        for c in clips:
-            ev, region = w.put(c, track, seq, number, c["position_tick"], channel)
+        for ev, region in w.put(clips, track, seq, number, 0, channel):
             regions.append(region)
             events.append(ev)
-            w.set_placements(seq, before + events)
         w.set_placements(seq, before + _finish(events, clips, w.fades(clips, regions)))
         pd.records.append(_name_record(like, link, p["name"]))
         link += 4

@@ -31,6 +31,7 @@ Also: validate <paths...> | settempo | settempomap | setmidimaps
 """
 from __future__ import annotations
 import os
+import re
 import struct
 import sys
 import random
@@ -205,7 +206,8 @@ class ProjectData:
 
     def set_tempo_map(self, points, ppq: int = 960):
         """points = [(tick, bpm)] with tick at `ppq` resolution from song start
-        (tick 0 = bar 1). Rebuilds the tempo qSvE. Returns the event count."""
+        (tick 0 = bar 1; negative before it, see set_project_start_bar). Rebuilds
+        the tempo qSvE. Returns the event count."""
         idx = self._find_tempo_qsve()
         if idx is None:
             raise ValueError("tempo qSvE not found")
@@ -214,11 +216,12 @@ class ProjectData:
         for tick, bpm in points:
             scaled[round(tick * 960 / ppq)] = float(bpm)
         items = sorted(scaled.items())
-        if not items or items[0][0] != 0:
+        if not items or items[0][0] > 0:
             items.insert(0, (0, items[0][1] if items else 120.0))
-        # build events with altpos integrated from the tempo curve
+        # build events with altpos integrated from the tempo curve; bar 1 stays at ALTPOS_ORIGIN
         events = bytearray()
-        cum_sec = 0.0
+        early = [p for p in items if p[0] < 0] + [(0, None)]
+        cum_sec = -sum((b[0] - a[0]) / 960.0 * (60.0 / a[1]) for a, b in zip(early, early[1:]))
         prev_tick = prev_bpm = None
         for n, (tick, bpm) in enumerate(items):
             if prev_tick is not None:
@@ -343,7 +346,7 @@ class ProjectData:
     def _build_marker_name_qsxt(cls, template_hdr36: bytes, name: str, linkid: int) -> bytes:
         """Build a marker-name qSxT record. template_hdr36 = a 36-byte record
         header to clone (tag/flags); link-id and size are patched here."""
-        rtf = cls.MARKER_RTF_PREFIX + name.encode("latin-1") + b"}"
+        rtf = cls.MARKER_RTF_PREFIX + rtf_escape(name) + b"}"
         rtf_off = 0x62
         payload = bytearray(rtf_off) + rtf
         size = len(payload)
@@ -1051,7 +1054,7 @@ class ProjectData:
         for tick, num, den in points:
             scaled[round(tick * 960 / ppq)] = (int(num), int(den))
         items = sorted(scaled.items())
-        if not items or items[0][0] != 0:
+        if not items or items[0][0] > 0:                      # the first one goes in the header, which has no position
             items.insert(0, (0, items[0][1] if items else (4, 4)))
         (init_num, init_den) = items[0][1]
         changes = items[1:]
@@ -1084,6 +1087,9 @@ class ProjectData:
         out = [(0, hdr[self.SIG_INIT_NUM_OFF], 1 << hdr[self.SIG_INIT_DENEXP_OFF])]
         for pos, num, den, _flag, _secidx in self.decode_sig_events(raw):
             out.append((round((pos - self.TEMPO_ORIGIN) * ppq / 960), num, den))
+        if len(out) > 1 and out[1][0] <= 0:                    # changes before bar 1: put the initial one, which
+            _t, num, den = out[0]                              # has no position of its own, a bar earlier
+            out[0] = (out[1][0] - 4 * ppq * num // den, num, den)
         return out
 
     def get_tempo_map(self, ppq: int = 960):
@@ -1171,6 +1177,61 @@ def _ticks(whole, frac):
     return whole + frac / 65536 if frac else whole
 
 
+def rtf_escape(text):
+    """`text` as RTF body bytes, escaped the way macOS (and so Logic) writes it."""
+    out, unicode_seen = bytearray(), False
+    for ch in text.replace("\r\n", "\n").replace("\r", "\n"):
+        if ch in "\\{}\n":
+            out += b"\\" + ch.encode()
+            unicode_seen = unicode_seen and ch != "\n"                       # macOS repeats \\uc0 in each paragraph
+        elif ch == "\t" or " " <= ch <= "~":
+            out += ch.encode()
+        else:
+            try:
+                out += b"\\'%02x" % ch.encode("cp1252")[0]
+            except UnicodeEncodeError:
+                out += b"" if unicode_seen else b"\\uc0"
+                unicode_seen = True
+                for unit in struct.unpack(f"<{len(ch.encode('utf-16-le')) // 2}H", ch.encode("utf-16-le")):
+                    out += b"\\u%d " % unit
+    return bytes(out)
+
+
+_RTF_TOKEN = re.compile(rb"\\'([0-9a-fA-F]{2})|\\([a-zA-Z]+)(-?\d+)? ?|\\(.)|([{}])|([^\\{}])", re.S)
+_RTF_NO_TEXT = (b"fonttbl", b"colortbl", b"stylesheet", b"info", b"pict")
+_RTF_CHAR = {b"par": "\n", b"line": "\n", b"tab": "\t", b"~": "\xa0", b"\n": "\n", b"\r": "\n", b"\\": "\\", b"{": "{", b"}": "}"}
+
+
+def rtf_text(raw):
+    """Plain text of the first RTF document in `raw` ("" if there is none)."""
+    start = raw.find(b"{\\rtf")
+    out, stack, hidden, fallback, drop = bytearray(), [], False, 1, 0       # out is UTF-16
+    for m in _RTF_TOKEN.finditer(raw, start) if start >= 0 else ():
+        code, word, num, symbol, brace, char = m.groups()
+        if brace == b"{":
+            stack.append((hidden, fallback))
+        elif brace:
+            hidden, fallback = stack.pop()
+            if not stack:
+                break
+        elif symbol == b"*" or word in _RTF_NO_TEXT:
+            hidden = True
+        elif hidden or char in (b"\n", b"\r"):
+            continue
+        elif word == b"uc":
+            fallback = int(num or 1)
+        elif word == b"u" and num:
+            out += struct.pack("<H", int(num) & 0xFFFF)
+            drop = fallback                                                 # stand-ins for old readers follow
+        elif word or symbol:
+            out += _RTF_CHAR.get(word or symbol, "").encode("utf-16-le")
+        elif drop:
+            drop -= 1
+        else:
+            out += (bytes([int(code, 16)]) if code else char).decode("cp1252", "replace").encode("utf-16-le")
+    return out.decode("utf-16-le", "replace")
+
+
 class TimeMap:
     """Meter/tempo-aware musical-position conversions on Logic's 960-PPQ grid.
 
@@ -1211,9 +1272,7 @@ class TimeMap:
         msc = {}
         for tick, num, den in (meter_map or []):
             msc[round(tick * self.PPQ / ppq)] = (int(num), int(den))
-        mitems = sorted(msc.items())
-        if not mitems or mitems[0][0] != 0:
-            mitems.insert(0, (0, mitems[0][1] if mitems else (4, 4)))
+        mitems = self._from_bar_1(msc, (4, 4))
         self._meters = []
         start_bar = 1.0
         for i, (tick, (num, den)) in enumerate(mitems):
@@ -1226,9 +1285,7 @@ class TimeMap:
         tsc = {}
         for tick, bpm in (tempo_map or []):
             tsc[round(tick * self.PPQ / ppq)] = float(bpm)
-        titems = sorted(tsc.items())
-        if not titems or titems[0][0] != 0:
-            titems.insert(0, (0, titems[0][1] if titems else 120.0))
+        titems = self._from_bar_1(tsc, 120.0)
         self._tempos = []
         cum = 0.0
         for i, (tick, bpm) in enumerate(titems):
@@ -1236,6 +1293,14 @@ class TimeMap:
                 ptick, pbpm = titems[i - 1]
                 cum += ((tick - ptick) / self.PPQ) * (60.0 / pbpm)
             self._tempos.append((tick, bpm, cum))
+
+    @staticmethod
+    def _from_bar_1(points, default):
+        """{tick: value} as a sorted list that starts at tick 0 with the value in force there."""
+        items = sorted(points.items())
+        before = [v for t, v in items if t <= 0]
+        first = before[-1] if before else items[0][1] if items else default
+        return [(0, first)] + [(t, v) for t, v in items if t > 0]
 
     @classmethod
     def from_midimap(cls, mm) -> "TimeMap":
@@ -3893,9 +3958,10 @@ def synthesize_av_region_bundle(template_bundle, out_bundle, *, instruments=0, a
         if len(rates) == 1 and next(iter(rates)) in ProjectData.SR_GNOS:
             pd.set_project_sample_rate(next(iter(rates)))
 
+    midi_ids = []
     if midi_regions:
         mproto = _pd(midi_prototype_bundle) if midi_prototype_bundle else _baked_infra()["midi_region_proto"]
-        synthesize_midi_regions(pd, midi_regions, prototype=mproto)
+        midi_ids = synthesize_midi_regions(pd, midi_regions, prototype=mproto)
 
     data = pd.serialize()
     if ProjectData.parse(data).serialize() != data:
@@ -3903,7 +3969,7 @@ def synthesize_av_region_bundle(template_bundle, out_bundle, *, instruments=0, a
     _assemble_bundle(base_files, out_bundle, data, wav_assign=wav_assign, rates=rates,
                      added_tracks=instruments + audio)
     summary = {"instruments": instruments, "audio": audio, "audio_regions": len(audio_regions),
-               "midi_regions": len(midi_regions),
+               "midi_regions": len(midi_regions), "midi_region_indices": midi_ids,
                "project_SR": (next(iter(rates)) if len(rates) == 1 else "mixed" if rates else None)}
     if verbose:
         print(f"wrote {out_bundle} (+{instruments} inst, +{audio} audio, "
@@ -3978,22 +4044,29 @@ def synthesize_midi_regions(pd, specs, *, prototype, region_index_base=MIDI_REGI
       notes      : [(tick, pitch, velocity, length)] region-RELATIVE @960 PPQ
       tick       : region START, 960-PPQ from bar 1 (default 0 = bar 1)
       name       : region display name (optional; else keeps the prototype's)
-    Region cluster indices start at `region_index_base` (a free high range that doesn't
-    collide with audio regions, which use low clusters)."""
+    Region cluster indices count up from `region_index_base` (a high range that doesn't
+    collide with audio regions, which use low clusters), skipping any the project already
+    uses, so address the regions by the returned indices and not by counting."""
     if isinstance(prototype, dict):
         group, proto_ev, proto_chan = prototype["group"], prototype["event"], prototype["proto_chan"]
     else:
         group, proto_ev, proto_chan = _midi_region_prototype(prototype)
     instpos = _instrument_arrange_positions(pd)
     clones, events, out = [], [], []
-    for i, spec in enumerate(specs):
+    ident = lambda tag, raw: (tag, struct.unpack_from("<H", raw, 0x06)[0])
+    kinds = {ident(tag, raw) for tag, raw in group}
+    taken = {_u32(r.raw, 0x08) for r in pd.records if len(r.raw) >= REC_HEADER_SIZE and ident(r.tag, r.raw) in kinds}
+    ridx = region_index_base - SYNTH_IDX_STRIDE
+    for spec in specs:
+        ridx += SYNTH_IDX_STRIDE
+        while ridx in taken:
+            ridx += SYNTH_IDX_STRIDE
         inst_track, notes = spec[0], list(spec[1])
         tick = int(spec[2]) if len(spec) > 2 and spec[2] is not None else 0
         name = spec[3] if len(spec) > 3 else None
         if int(inst_track) not in instpos:
             raise ValueError(f"instrument track {inst_track} out of range (have {len(instpos)})")
         apos, chan = instpos[int(inst_track)]
-        ridx = region_index_base + i * SYNTH_IDX_STRIDE
         for tag, raw in group:
             b = bytearray(raw)
             for o in range(len(b) - 3):                        # re-stamp the channel ref(s)

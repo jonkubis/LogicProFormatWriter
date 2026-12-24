@@ -30,10 +30,9 @@ Everything here is verified against real sessions (see PROJECTDATA_FORMAT.md §3
 """
 from __future__ import annotations
 
-import re
 import struct
 
-from .projectdata import ProjectData, _u32, REC_HEADER_SIZE, REC_SIZE_OFF
+from .projectdata import ProjectData, _u32, REC_HEADER_SIZE, REC_SIZE_OFF, rtf_text
 from . import inspect as _lx
 from .sequences import AUDIO_PLACE, SequenceGraph, fade_type_name
 
@@ -151,9 +150,8 @@ def markers(pd):
     names = {}
     for r in pd.records:
         if r.tag == b"qSxT":
-            m = re.search(rb"\\cf2 (.*?)\}", r.raw, re.S)
-            if m:
-                names[_u16(r.raw, 0x0a)] = m.group(1).decode("latin-1", "replace").strip()
+            if b"{\\rtf" in r.raw:
+                names[_u16(r.raw, 0x0a)] = rtf_text(r.raw).strip()
     return [(tick, names.get(lid, "")) for lid, tick in evs]
 
 

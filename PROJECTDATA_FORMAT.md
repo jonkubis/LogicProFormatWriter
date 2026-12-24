@@ -170,6 +170,8 @@ ev+0x10  uint32 tempo (BPM*10000)
 ev+0x14  00 00 40 88                 const
 ev+0x18  uint32 altpos               absolute-time cache, EXACT formula:
                                       altpos = 7_200_000 + round( Σ (Δtick/960)*(60/bpm_seg) * 2000 )
+                                      (counted from bar 1: negative for events before it. Logic keeps
+                                      such events first in the list; the opening meter has no position)
                                       (origin 7.2M = 1hr SMPTE; 2000 units/sec)
 ev+0x1c  00 00 00 00
 ```
@@ -228,6 +230,9 @@ name qSxT record:
   hdr+0x0a  uint16 link-id  (same 4/8/12 — matches the event)
   payload: [u32 size][12B zero][u32 rtf_off=0x62][u32 size][13 00 00 00][1B 1B 2F 2F 52 52][zero-pad to 0x62][RTF]
   RTF = standard Cocoa RTF (cocoartf2867 ...) ending '\f0\fs24 \cf2 <NAME>}'
+        <NAME> is escaped as macOS writes it: \\ \{ \} ; \'xx for cp1252 characters; otherwise \uc0 once per
+        paragraph, then \uNNNNN and a space per UTF-16 unit; a line break is a backslash + newline.
+        Real names also use \cf0/\cf1, so read the document's text rather than searching for \cf2.
 ```
 The **marker track** (cluster + a metadata `qSxT` + the empty marker `qSvE`) does NOT exist in a fresh
 project. Logic creates it the first time you add a marker. **Easiest base trick:** in Logic, add a
@@ -2676,6 +2681,10 @@ Until 2026-12-23 `midi_notes` stopped at the first event that was not a plain 32
 56,626 of the 730,101 notes in these projects. A region's length is at `qeSM` name end `+0x3c`; 18,816 of 30,421
 regions with a successor end exactly where it starts. About 15% of the stored notes lie outside their region:
 `session_model` leaves those out, `midi_notes` returns them.
+
+Record indices (`+0x08`) are numbered **per class**: Logic's own 1000-track project has both a class `0x17` and a class
+`0x19` record at `0x4000000`. Match on class and index together. Within a class none of 582 projects repeats an
+index of a `qeSM`, `qSvE`, `tSxT` or `lytS`.
 
 ### 42.10 Plain folders
 *Pack Folder* (`fixtures/logic_saves/FOLDER`) adds a track with a channel of its own and puts one `0x20` placement on
