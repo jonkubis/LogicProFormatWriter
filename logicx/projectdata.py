@@ -3145,13 +3145,16 @@ def activate_audio_track(pd, *, ids=None, reindex=False, drummer=True, stereo=Fa
     if srec is None:
         raise RuntimeError(f"no source ivnE at idx 0x{cur_max:06x}")
     src = bytearray(srec.raw)
-    new = bytearray(src)
+    # The offsets past the name hold for a name of 7 or 8 characters ("Audio 1"); a source that has
+    # been renamed is cloned with a name of that length, or the UUID lands in the wrong place.
+    renamed = struct.unpack_from("<H", src, IVNE_NAME_LEN)[0] not in (7, 8)
+    new = bytearray(_set_ivne_name(src, f"Audio {T}"[:8])) if renamed else bytearray(src)
     struct.pack_into("<I", new, IVNE_IDX, new_idx)
     struct.pack_into("<I", new, IVNE_IDX2, slot)
     new[IVNE_LINK76] = (src[IVNE_LINK76] + 0x42) & 0xff
-    new[IVNE_ORD_CA] = (src[IVNE_ORD_CA] + 1) & 0xff      # NOTE single-byte name
-    new[IVNE_ORD_CC] = (src[IVNE_ORD_CC] + 1) & 0xff      # counter -> "Audio :" past 9
-    new[IVNE_ORD_CF] = (src[IVNE_ORD_CF] + 1) & 0xff
+    new[IVNE_ORD_CA] = (new[IVNE_ORD_CA] + 1) & 0xff      # NOTE single-byte name
+    new[IVNE_ORD_CC] = (new[IVNE_ORD_CC] + 1) & 0xff      # counter -> "Audio :" past 9
+    new[IVNE_ORD_CF] = (new[IVNE_ORD_CF] + 1) & 0xff
     new[IVNE_UUID:IVNE_UUID + 16] = chan_uuid
     new[IVNE_ISLAST] = 0x01
     src[IVNE_ISLAST] = 0x00

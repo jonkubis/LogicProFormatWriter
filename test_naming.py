@@ -100,4 +100,17 @@ ok(_ocua_for_channel(b2, KART_BASE_CHAN).raw[OCUA_FMT_NCH] == 1, "track 1 mono (
 ok(_ocua_for_channel(b2, KART_BASE_CHAN + SYNTH_IDX_STRIDE).raw[OCUA_FMT_NCH] == 2, "track 2 stereo")
 shutil.rmtree(out2.parent)
 
+# 7) tracks added after a RENAMED one get a channel strip of their own ---------------
+for name in ("V", "Audio 1", "Vocal 12", "Lead Vocal"):
+    out3 = Path(tempfile.mkdtemp()) / "added.logicx"
+    synthesize_track_region_bundle(TMPL, PROTO, out3, [(1, F21 / "047.wav", 0)], names=[name], seed=4, verbose=False)
+    b3 = load(out3)
+    for _ in range(2):
+        activate_audio_track(b3, ids=IdGen(5))
+    b3 = ProjectData.parse(b3.serialize())
+    chans = [KART_BASE_CHAN + i * SYNTH_IDX_STRIDE for i in range(3)]
+    ok(all(_ocua_for_channel(b3, c) is not None for c in chans), f"tracks added after {name!r} have their strips")
+    ok(tname(b3, 1) == name, f"{name!r} keeps its name")
+    shutil.rmtree(out3.parent)
+
 print(f"OK — {PASS} assertions passed (audio track naming)")
